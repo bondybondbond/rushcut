@@ -115,6 +115,10 @@ def signature(clips, config, output_resolution, mode, target_fps_raw) -> str:
         ],
         "clips": clip_sig,
     }
+    # #232 debug-only trim route: keyed only when set, so default-route cache keys are
+    # unchanged while the two routes can never reuse each other's film.
+    if config.get("trim_mode") == "window":
+        payload["trim_mode"] = "window"
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
 

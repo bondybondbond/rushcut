@@ -31,7 +31,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import subprocess
@@ -59,7 +59,7 @@ from .transitions import (
     resolve_cuts,
     card_duration_s,
 )
-from .trim import trim  # partial-GOP trim_smart() (#104) explored and removed --
+from .trim import Window, trim, trim_window, window_input_args  # partial-GOP trim_smart() (#104) explored and removed --
                           # 19-31% real-render regression under contention, see #104
 from .utils import FFMPEG, ffmpeg_run, ffmpeg_run_progress, ffprobe_json, get_duration, get_frame_size, has_audio, log_av_sync
 from .zoom import build_zoom_vf
@@ -95,6 +95,9 @@ class ClipItem:
     volume: float
     zoom_vf: "str | None"
     kind: str = "clip"
+    # #232 window route only: how to read `path`, and the clip's true length (the file is
+    # longer than the clip). None = read the whole file, probe its length (default route).
+    window: "Window | None" = None
 
 
 def unzip_clip_items(items: "list[ClipItem]") -> "tuple[list, list[float], list | None]":
@@ -110,6 +113,24 @@ def unzip_clip_items(items: "list[ClipItem]") -> "tuple[list, list[float], list 
     volumes = [it.volume for it in items]
     zoom_vfs = [it.zoom_vf for it in items] if any(it.zoom_vf for it in items) else None
     return paths, volumes, zoom_vfs
+
+
+def item_duration(item: "ClipItem") -> float:
+    """Length of one render item. The ONLY duration source for items: a window file must
+    never be probed (#232)."""
+    return item.window.dur_s if item.window is not None else get_duration(item.path)
+
+
+def item_input_args(items: "list[ClipItem]", to_path=str) -> list:
+    """ffmpeg input arguments for render items, in order -- every render -i site uses this."""
+    return [a for it in items for a in window_input_args(to_path(it.path), it.window)]
+
+
+def item_resets(items: "list[ClipItem]") -> "list[bool] | None":
+    """Which video inputs need their timestamps reset (window inputs). None when no item does,
+    which leaves the default route's filter graphs untouched."""
+    flags = [it.window is not None for it in items]
+    return flags if any(flags) else None
 
 # Progress bar stage weights (#12) — empirical buckets from render-timing-log.jsonl,
 # NOT live-derived from a single render (would overfit to one project's clip count/
@@ -860,7 +881,13 @@ def run_pipeline(
     report_stage("Trimming clips...", step_key="trim")
     t0 = time.time()
 
+    # #232: debug-only window route (stream-copy video, cut in the final encode).
+    use_window = config.get("trim_mode") == "window"
+    windows: "list[Window | None]" = [None] * n_clips  # moved onto ClipItem below
+
     if trim_active:
+        if use_window:
+            log.info("[render] Step 2: trim_mode=window (stream-copy windows, no video re-encode)")
         log.info("[render] Step 2: trim (user overrides: %s, silence_removal: %s)",
                  has_user_trims, config.get("silence_removal", False))
         trimmed = list(current_paths)  # default: passthrough (overwritten below for trim jobs)
@@ -912,7 +939,12 @@ def run_pipeline(
                     trim_counts["started"] += 1
                     report_stage(_trim_label(), step_key="trim")
                 out = tmp / f"trim_{i}.mp4"
-                trimmed[i] = trim(p, start, end, out, threads=threads_per_worker)
+                if use_window:
+                    windows[i] = trim_window(p, start, end, out, _fps_float(target_fps_raw),
+                                             threads=threads_per_worker)
+                    trimmed[i] = out
+                else:
+                    trimmed[i] = trim(p, start, end, out, threads=threads_per_worker)
 
             with ThreadPoolExecutor(max_workers=MAX_PARALLEL_TRIM) as pool:
                 futures = [
@@ -961,7 +993,10 @@ def run_pipeline(
                 eff, fx, fy = "gentle", None, None
             else:
                 continue
-            zoom_vf_by_index[i] = build_zoom_vf(p, eff, fx, fy)
+            zoom_vf_by_index[i] = build_zoom_vf(
+                p, eff, fx, fy,
+                duration_s=windows[i].dur_s if windows[i] is not None else None,
+            )
             if zoom_vf_by_index[i]:
                 built += 1
         log.info("[zoom-embed] built %d/%d vf strings", built, len(current_paths))
@@ -988,8 +1023,8 @@ def run_pipeline(
     # lockstep. Cards get volume=1.0 (they carry no audio) and zoom_vf=None
     # (never zoomed).
     items: "list[ClipItem]" = [
-        ClipItem(path=p, volume=v, zoom_vf=z)
-        for p, v, z in zip(current_paths, volume_by_index, zoom_vf_by_index)
+        ClipItem(path=p, volume=v, zoom_vf=z, window=w)
+        for p, v, z, w in zip(current_paths, volume_by_index, zoom_vf_by_index, windows)
     ]
 
     # 4. Cards (pre-render as video segments, spliced at each card's position, #148).
@@ -1027,7 +1062,7 @@ def run_pipeline(
             order.append(("clip", i, None))
     card_len = None if _between_on else card_duration_s(None, 0, False)
     cut_plan = resolve_cuts(
-        [get_duration(items[ref].path) if kind == "clip" else card_len for kind, ref, _ in order],
+        [item_duration(items[ref]) if kind == "clip" else card_len for kind, ref, _ in order],
         _between_on,
         config.get("opening_transition", "none") != "none",
         config.get("closing_transition", "none") != "none",
@@ -1082,7 +1117,7 @@ def run_pipeline(
     # #86: output on NTFS render_work so Windows ffmpeg.exe (AMF) can write it (single-
     # clip, monolithic, and the U1g open/close post-pass all target this path).
     output = render_work / "render.mp4"
-    durations = [get_duration(p) for p in current_paths]
+    durations = [item_duration(it) for it in items]
     audio_flags = [has_audio(p) for p in current_paths]
     t0 = time.time()
 
@@ -1222,6 +1257,9 @@ def run_pipeline(
 
     current_paths = _localise_inputs(current_paths, tmp)
     log.info("[render] all inputs localised to tmpfs")
+    # Items carry the final input path (silence injection / localising may have replaced it)
+    # together with its window, so every -i site below reads both from one record.
+    items = [replace(it, path=p) for it, p in zip(items, current_paths)]
 
     # ---------------------------------------------------------------
     # U1g: segmented (memory-bounded) xfade render.
@@ -1279,15 +1317,16 @@ def run_pipeline(
             progress["batch"] = bi + 1
             progress["batch_len"] = len(idxs)
             bdurs = b["local_durations"]
-            bpaths = [current_paths[k] for k in idxs]
             # Global cut between clip k and k+1 == per_cut_names[k]; this
             # batch's cuts are the global cuts idxs[0]..idxs[-2].
             bnames = [per_cut_names[k] for k in idxs[:-1]]
             bzoom = [zoom_vfs[k] for k in idxs] if zoom_vfs else None
             bcuts = [cut_plan.between_s[k] for k in idxs[:-1]]
+            bitems = [items[k] for k in idxs]
             vfc, v_out_b = build_batch_video_fc(
                 bdurs, bnames, mode, output_resolution, bcuts, zoom_vfs=bzoom,
                 target_fps_raw=target_fps_raw, clip_tbn_str=_fps_to_tbn(target_fps_raw),
+                reset_pts=item_resets(bitems),
             )
 
             # Drop the leading (pre-window) part INSIDE the filter graph -- a
@@ -1309,12 +1348,12 @@ def run_pipeline(
 
             seg = seg_tmp / f"u1g_seg_{bi}.mp4"
 
-            def _build_batch(b_argv, c_args, paths, out_path, graph, vmap, nfr):
+            def _build_batch(b_argv, c_args, in_items, out_path, graph, vmap, nfr):
                 if is_amf:
-                    in_args = [a for p in paths for a in ("-i", to_win_path(p))]
+                    in_args = item_input_args(in_items, to_win_path)
                     o = to_win_path(out_path)
                 else:
-                    in_args = [a for p in paths for a in ("-i", str(p))]
+                    in_args = item_input_args(in_items)
                     o = str(out_path)
                 return (
                     b_argv + ["-y"] + in_args
@@ -1323,13 +1362,13 @@ def run_pipeline(
                     + c_args + [o]
                 )
 
-            cmd = _build_batch(bin_argv, codec_args, bpaths, seg, vfc, v_out_b, n_frames)
+            cmd = _build_batch(bin_argv, codec_args, bitems, seg, vfc, v_out_b, n_frames)
 
-            def _fb_batch(_paths=bpaths, _graph=vfc, _vmap=v_out_b, _seg=seg, _nfr=n_frames):
+            def _fb_batch(_items=bitems, _graph=vfc, _vmap=v_out_b, _seg=seg, _nfr=n_frames):
                 fb_argv, fb_codec, _ = video_encoder_args(
                     mode, output_resolution, win_ffmpeg, force_libx264=True
                 )
-                in_args = [a for p in _paths for a in ("-i", str(p))]
+                in_args = item_input_args(_items)
                 return (
                     fb_argv + ["-y"] + in_args
                     + ["-filter_complex", _graph, "-map", _vmap, "-an"]
@@ -1578,7 +1617,7 @@ def run_pipeline(
         mux_target = output
         if a_out_lbl:
             audio_full = seg_tmp / "u1g_audio_full.m4a"
-            in_args = [a for p in current_paths for a in ("-i", str(p))]
+            in_args = item_input_args(items)
             ffmpeg_run(
                 [FFMPEG, "-y"] + in_args
                 + ["-filter_complex", afc, "-map", a_out_lbl, "-vn",
@@ -1713,18 +1752,19 @@ def run_pipeline(
             target_fps_raw=target_fps_raw,
             clip_tbn_str=_fps_to_tbn(target_fps_raw),
             zoom_vfs=zoom_vfs,
+            reset_pts=item_resets(items),
         )
         # V4.1: no loudnorm fused here -- Step 5 output is the clean, cacheable
         # intermediate; loudnorm is deferred to the final _apply_audio_treatment.
         a_map = a_out
         log.info("[render] filter_complex:\n  %s", fc)
 
-        def _build_multi(b_argv, c_args, paths, out_path):
+        def _build_multi(b_argv, c_args, in_items, out_path):
             if is_amf:
-                in_args = [arg for p in paths for arg in ("-i", to_win_path(p))]
+                in_args = item_input_args(in_items, to_win_path)
                 o = to_win_path(out_path)
             else:
-                in_args = [arg for p in paths for arg in ("-i", str(p))]
+                in_args = item_input_args(in_items)
                 o = str(out_path)
             return (
                 b_argv + ["-y"] + in_args
@@ -1735,11 +1775,11 @@ def run_pipeline(
                 + [o]
             )
 
-        cmd = _build_multi(bin_argv, codec_args, current_paths, output)
+        cmd = _build_multi(bin_argv, codec_args, items, output)
 
         def _fallback_multi():
             fb_argv, fb_codec, _ = video_encoder_args(mode, output_resolution, win_ffmpeg, force_libx264=True)
-            in_args = [arg for p in current_paths for arg in ("-i", str(p))]
+            in_args = item_input_args(items)
             return (
                 fb_argv + ["-y"] + in_args
                 + ["-filter_complex", fc, "-map", v_out]

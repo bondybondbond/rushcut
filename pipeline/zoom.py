@@ -155,6 +155,7 @@ def build_zoom_vf(
     zoom_mode: str | None,
     focal_x: float | None = None,
     focal_y: float | None = None,
+    duration_s: float | None = None,
 ) -> str | None:
     """Pure vf-string builder for the embed-zoom path (issue #67 benchmark).
 
@@ -164,6 +165,9 @@ def build_zoom_vf(
     Probes the input clip (dims + duration) exactly like apply_zoom so the
     kenburns motion basis matches the pre-encode path byte-for-byte.
 
+    duration_s (#232): the clip's length when the file is longer than the clip (window
+    route); None = use the probed file duration.
+
     Returns None for a no-op ("none"/empty) zoom_mode.
     """
     if not zoom_mode or zoom_mode == "none":
@@ -172,6 +176,8 @@ def build_zoom_vf(
     fx = max(0.0, min(1.0, focal_x if focal_x is not None else 0.5))
     fy = max(0.0, min(1.0, focal_y if focal_y is not None else 0.5))
     iw, ih, clip_dur = _probe(clip_path)
+    if duration_s is not None:
+        clip_dur = duration_s
 
     kb = _parse_kenburns(zoom_mode)
     if kb is not None:

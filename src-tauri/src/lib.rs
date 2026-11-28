@@ -1875,6 +1875,13 @@ async fn start_job(
             .map(|v| v == "1")
             .unwrap_or(false);
         obj.insert("force_normalise".to_string(), json!(force_normalise));
+
+        // #232: trim_mode -- debug-only switch for the stream-copy window trim route.
+        // Same mechanism as force_normalise. Inserted only when requested, so the
+        // default manifest is unchanged. Never exposed in UI.
+        if std::env::var("RUSHCUT_TRIM_MODE").map(|v| v == "window").unwrap_or(false) {
+            obj.insert("trim_mode".to_string(), json!("window"));
+        }
     }
 
     // Write manifest JSON to Windows TEMP

@@ -235,6 +235,9 @@ def main() -> None:
             # read directly from os.environ here (WSL spawn forwards no env vars --
             # same class of gap as use_hevc_amf above). Never exposed in UI.
             "force_normalise": bool(settings.get("force_normalise", False)),
+            # #232: debug-only trim route ("window"), injected by Rust start_job from
+            # RUSHCUT_TRIM_MODE. Any other value = today's re-encoding trim.
+            "trim_mode": settings.get("trim_mode") or "default",
             # #86: NTFS scratch base so AMF (Windows ffmpeg.exe) output targets are
             # real /mnt/c paths, not /tmp -> \\wsl.localhost UNC (Permission denied).
             "ntfs_tmp_base": ntfs_tmp_base,

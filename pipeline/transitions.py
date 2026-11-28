@@ -301,6 +301,7 @@ def _sv_node(
     canvas: str,
     zoom_vfs: "list[str | None] | None",
     clip_tbn_str: "str | None" = None,
+    reset_pts: "list[bool] | None" = None,
 ) -> str:
     """Per-clip pre-scale node `[{i}:v]...[sv{i}]`.
 
@@ -338,6 +339,10 @@ def _sv_node(
     z = zoom_vfs[i] if (zoom_vfs and i < len(zoom_vfs) and zoom_vfs[i]) else None
     pre = f"{z}," if z else ""
     tb = f",settb={clip_tbn_str}" if clip_tbn_str else ""
+    # #232 window inputs: restart timestamps at 0 before anything time-based (zoom) sees them.
+    # Without this a constant-frame-rate output repeats the first frame.
+    if reset_pts and reset_pts[i]:
+        pre = f"setpts=PTS-STARTPTS,{pre}"
     return f"[{i}:v]{pre}{canvas}{tb}[sv{i}]"
 
 
@@ -350,6 +355,7 @@ def build_batch_video_fc(
     zoom_vfs: "list[str | None] | None" = None,
     target_fps_raw: str = "30000/1001",
     clip_tbn_str: str = "1/30000",
+    reset_pts: "list[bool] | None" = None,
 ) -> "tuple[str, str]":
     """Video-only filter_complex for ONE batch of clips (U1g segmented render).
 
@@ -380,8 +386,9 @@ def build_batch_video_fc(
     # (open/close), handled separately here by build_open_close_post_fc(). #284: a batch
     # with a HARD cut joins with concat, whose timebase must be pinned back before the next
     # xfade, so only then are the inputs pinned to the same value (see _video_join).
-    sv_tbn = clip_tbn_str if any(c <= 0 for c in cuts) else None
-    parts = [_sv_node(i, canvas, zoom_vfs, sv_tbn) for i in range(n)]
+    # #232: a copied window keeps its source's timebase, so a batch holding one pins it too.
+    sv_tbn = clip_tbn_str if (any(c <= 0 for c in cuts) or reset_pts) else None
+    parts = [_sv_node(i, canvas, zoom_vfs, sv_tbn, reset_pts) for i in range(n)]
     if n == 1:
         parts.append(f"[sv0]null{v_out}")
         return _force_yuv420p_tail("; ".join(parts), v_out), v_out
@@ -604,6 +611,7 @@ def build_filter_complex(
     target_fps_raw: str = "30000/1001",
     clip_tbn_str: str = "1/30000",
     zoom_vfs: "list[str | None] | None" = None,
+    reset_pts: "list[bool] | None" = None,
 ) -> tuple[str, str, str]:
     """
     Build filter_complex string for N clips with xfade transitions.
@@ -695,7 +703,9 @@ def build_filter_complex(
     # -----------------------------------------------------------------------
     if transition == "none" and not shuffle_between and not has_open and not has_close:
         any_audio = any(audio_flags)
-        pre_scale = "; ".join(_sv_node(i, canvas, zoom_vfs, clip_tbn_str) for i in range(n))
+        pre_scale = "; ".join(
+            _sv_node(i, canvas, zoom_vfs, clip_tbn_str, reset_pts) for i in range(n)
+        )
         scaled_inputs = "".join(f"[sv{i}]" for i in range(n))
         video_filter = f"{pre_scale}; {scaled_inputs}concat=n={n}:v=1:a=0{v_out}"
         if not any_audio:
@@ -718,7 +728,7 @@ def build_filter_complex(
 
     # Pre-scale every clip input to fixed canvas — [sv0],[sv1],...
     for i in range(n):
-        all_parts.append(_sv_node(i, canvas, zoom_vfs, clip_tbn_str))
+        all_parts.append(_sv_node(i, canvas, zoom_vfs, clip_tbn_str, reset_pts))
 
     # --- Between-clips video ---
     # Label for the output of the between-clip stage.

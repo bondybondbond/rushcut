@@ -30,6 +30,7 @@ COL = {"card": (255, 39, 255), "red": (255, 0, 0), "green": (0, 255, 0), "blue":
        "orange": (255, 128, 0), "violet": (128, 0, 255)}
 ORDER = ["red", "green", "blue", "yellow", "cyan", "white", "grey", "orange", "violet"]
 TOL = 12  # colour tolerance: a second-generation encode drifts ~9 levels; 12 admits < 5 % of a fade
+TRIM_MODE = ""  # --trim-mode window: #232 stream-copy trim route (debug switch)
 SIZES = {"draft": (640, 360), "1080p": (1920, 1080), "4k": (3840, 2160)}
 
 
@@ -102,6 +103,8 @@ def render(root: Path, work: Path, name: str, spec: dict, res: str):
         cards.append({"text": "T", "color": "#FF00FF", "position": pos - len(cards)})
     settings = {**spec["settings"], "output_resolution": "4k" if res == "4k" else "1080p",
                 "music_mood": "none", "cards": cards}
+    if TRIM_MODE:
+        settings["trim_mode"] = TRIM_MODE
     run_dir = work / f"run_{name}"
     shutil.rmtree(run_dir, ignore_errors=True)
     run_dir.mkdir(parents=True)
@@ -114,6 +117,11 @@ def render(root: Path, work: Path, name: str, spec: dict, res: str):
                         "--manifest-path", str(mp)], capture_output=True, text=True)
     log_file = run_dir / f"pipeline-{job}.log"
     log = r.stdout + r.stderr + (log_file.read_text() if log_file.exists() else "")
+    # Drop exactly the cache entry THIS run created: a later run with the same signature (the
+    # previous pipeline in --old, or a repeat of this test) must render, not copy this film.
+    for sig in re.findall(r"\[cache\] MISS ([0-9a-f]+)", log):
+        if f"[cache] wrote {sig}.mp4" in log:
+            Path(f"/tmp/rushcut-render-cache/{sig}.mp4").unlink(missing_ok=True)
     return r.returncode, out, log, run_dir
 
 
@@ -160,6 +168,10 @@ def run_case(name: str, spec: dict, work: Path, res: str, root: Path = ROOT, kee
         return ["render failed"], None
     if "[U1g][fallback]" in log or "falling back to monolithic" in log.lower():
         problems.append("segmented render fell back")
+    if "[cache] HIT" in log:
+        problems.append("render cache hit: nothing was rendered")
+    if TRIM_MODE == "window" and root == ROOT and "[trim-window]" not in log:
+        problems.append("window trim route did not run")
     drifts = [int(x) for x in re.findall(r"drift=(\d+) frame", log)]
     if any(d > 0 for d in drifts):
         problems.append(f"drift {drifts}")
@@ -213,7 +225,13 @@ def main() -> int:
     ap.add_argument("--res", choices=list(SIZES), default="draft")
     ap.add_argument("--only", default="")
     ap.add_argument("--old", default="", help="parent dir holding the previous pipeline/ (and fonts/)")
+    ap.add_argument("--trim-mode", choices=["", "window"], default="",
+                    help="#232 route under test; do not combine with --old (films are meant to differ)")
     a = ap.parse_args()
+    global TRIM_MODE
+    TRIM_MODE = a.trim_mode
+    if TRIM_MODE and a.old:
+        ap.error("--trim-mode and --old cannot be combined")
     work = Path(a.work_dir)
     work.mkdir(parents=True, exist_ok=True)
     names = [x for x in a.only.split(",") if x] or [k for k, v in CASES.items() if a.res != "draft" or not v["zoom"]]
