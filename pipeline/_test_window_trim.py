@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""#232 -- the window trim route (debug switch trim_mode=window).
+"""#232 -- trimming: a stream-copied window file, cut in the final encode.
 
 Synthetic 29.97 fps sources (keyframe every 1 s / ~8.3 s / B-frames / no audio). For every
-cut: the window, read the way the render reads it, must give exactly ceil(duration x fps)
-frames (fewer only at the source's end), byte-identical to an exact-seek decode of the source,
-under constant frame rate output; its audio must be the clip's length and within 1 ms.
-Also: without a window every argument list, filter graph and cache key is today's
-(--old <dir holding the previous pipeline/> compares against that checkout).
+cut: the window, read the way the render reads it (input args + the graph's first filters),
+must give exactly ceil(duration x fps) frames (fewer only at the source's end), byte-identical
+to an exact-seek decode of the source; its audio must be the clip's length, starting with the
+first picture (within 1 ms). Sources whose rate differs from the film's only by rounding
+(30 vs 29.97, 24 vs 23.976) must still give exactly the planned number of film frames.
 
 Run from WSL:
   python3 pipeline/_test_window_trim.py --work-dir <scratch> [--old <previous checkout>]
                                         [--read-ffmpeg <ffmpeg.exe to read the windows with>]
+--old <dir holding a previous pipeline/> also requires the filter graphs of films with no
+window input to be identical to that checkout's.
 """
 import argparse
 import array
@@ -22,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from pipeline import render, render_cache, transitions  # noqa: E402
+from pipeline import render, transitions  # noqa: E402
 from pipeline.trim import Window, trim_window, window_input_args  # noqa: E402
 
 FPS = 30000 / 1001
@@ -75,6 +77,12 @@ def best_lag(truth, got, span=300, n=4096):
     return max(scores)[1]
 
 
+def graph_filters(w: Window, fps_raw: str) -> str:
+    """The first video filters the render puts on this input."""
+    item = render.ClipItem(path=Path("w.mp4"), volume=1.0, zoom_vf=None, window=w)
+    return render.item_prefixes([item], fps_raw)[0]
+
+
 def win_path(path: str) -> str:
     return subprocess.run(["wslpath", "-w", path], capture_output=True, text=True, check=True).stdout.strip()
 
@@ -106,7 +114,7 @@ def test_cuts(work: Path, read_ffmpeg: str):
             ref = frame_md5("ffmpeg", ["-ss", ins, "-i", str(src)], ["-frames:v", str(wanted)])
             path = win_path(str(out)) if read_ffmpeg.endswith(".exe") else str(out)
             got = frame_md5(read_ffmpeg, window_input_args(path, w),
-                            ["-vf", "setpts=PTS-STARTPTS", "-r", "30000/1001"])
+                            ["-vf", graph_filters(w, "30000/1001"), "-r", "30000/1001"])
             check(got == ref, f"{label}: frames got={len(got)} expected={len(ref)} first_same={got[:1] == ref[:1]}")
             check(w.frames == len(ref), f"{label}: window.frames={w.frames} source gives {len(ref)}")
             check(abs(w.dur_s - w.frames / FPS) < 1e-9, f"{label}: dur_s {w.dur_s} != frames/fps")
@@ -144,25 +152,35 @@ def test_cuts(work: Path, read_ffmpeg: str):
         pass
 
 
-def graphs(tmod, with_reset_kwarg=False):
-    zoom = ["crop=10:10:0:0,scale=20:20", None, None, None]
-    plan = tmod.CutPlan(0.5, [1.5, 0.0, 1.5], 0.5)
-    extra = {"reset_pts": None} if with_reset_kwarg else {}
-    out = [
-        tmod.build_batch_video_fc([6.0, 5.0, 4.0, 6.0], ["fade"] * 3, "final", "4k", [1.5, 1.5, 1.5], zoom_vfs=zoom, **extra),
-        tmod.build_batch_video_fc([6.0, 5.0, 4.0, 6.0], ["fade"] * 3, "final", "1080p", [1.5, 0.0, 1.5], **extra),
-    ]
-    for transition in ("crossfade", "none"):
-        out.append(tmod.build_filter_complex(
-            ["a", "b", "c", "d"], [6.0, 5.0, 4.0, 6.0], [True] * 4, plan, transition=transition, mode="final",
-            output_resolution="4k", opening_transition="crossfade", closing_transition="dip_to_black",
-            zoom_vfs=zoom, **extra))
-    out.append(tmod.build_filter_complex(["a"], [6.0], [True], tmod.CutPlan(0.0, [], 0.0), transition="none",
-                                         mode="final", output_resolution="4k", **extra))
-    return out
+def test_rate_mismatch(work: Path, read_ffmpeg: str):
+    """A source rate that differs from the film rate by rounding: exactly the planned film frames."""
+    cases = 0
+    for src_rate, film_rate, gop in (("30", "30000/1001", "30"), ("30000/1001", "30", "30"), ("24", "24000/1001", "24")):
+        num, _, den = film_rate.partition("/")
+        fps = int(num) / int(den or 1)
+        src = work / f"rate_{src_rate.replace('/', '_')}.mp4"
+        sh(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=s=320x180:r={src_rate}:d=60",
+            "-f", "lavfi", "-i", "anoisesrc=r=48000:d=60:a=0.3:seed=3", "-c:v", "libx264", "-preset", "veryfast",
+            "-g", gop, "-bf", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(src)])
+        for cname, start, dur in (("mid", 7.337, 6.0), ("long", 3.011, 50.0), ("to-end", 52.4, 7.6), ("short", 20.2, 0.8), ("start", 0.0, 3.0)):
+            label = f"{src_rate}->{film_rate}/{cname}"
+            out = work / "rate_win.mp4"
+            w = trim_window(src, start, start + dur, out, fps)
+            path = win_path(str(out)) if read_ffmpeg.endswith(".exe") else str(out)
+            got = frame_md5(read_ffmpeg, window_input_args(path, w), ["-vf", graph_filters(w, film_rate), "-r", film_rate])
+            first = frame_md5("ffmpeg", ["-ss", f"{start:.4f}", "-i", str(src)], ["-frames:v", "1"])
+            check(len(got) == w.frames, f"{label}: graph gives {len(got)} frames, planned {w.frames}")
+            check(got[:1] == first, f"{label}: wrong first frame")
+            if cname != "to-end":
+                wanted = math.ceil(float(f"{(start + dur) - start:.4f}") * fps - 1e-6)
+                check(w.frames == wanted, f"{label}: {w.frames} frames, wanted {wanted}")
+            a = pcm(window_input_args(str(out), w))
+            check(abs(len(a) - round(w.dur_s * 48000)) <= (1100 if cname == "to-end" else 48), f"{label}: audio {len(a)} samples")
+            cases += 1
+    print(f"rate-mismatch cuts checked: {cases}")
 
 
-def test_default_route(old: str):
+def test_arguments():
     check(window_input_args("x.mp4", None) == ["-i", "x.mp4"], "no window must give exactly -i path")
     check(window_input_args("x.mp4", Window(0.5, 45 * FR, 45)) == ["-ss", "0.500000", "-t", "1.501500", "-i", "x.mp4"],
           "window args")
@@ -170,48 +188,64 @@ def test_default_route(old: str):
     check(window_input_args("x", Window(0.0, 46 * FR, 46))[3] == "1.534866", "-t must round down")
     items = [render.ClipItem(path=Path("a.mp4"), volume=1.0, zoom_vf=None),
              render.ClipItem(path=Path("b.mp4"), volume=1.0, zoom_vf=None)]
-    check(render.item_input_args(items) == ["-i", "a.mp4", "-i", "b.mp4"], "default item args")
-    check(render.item_resets(items) is None, "default route must not reset timestamps")
-    items[1].window = Window(0.25, 2.0, 60)
-    check(render.item_resets(items) == [False, True], "reset flags")
-    check(render.item_duration(items[1]) == 2.0, "window duration must not be probed")
-    fc, _ = transitions.build_batch_video_fc([6.0, 2.0], ["fade"], "final", "4k", [1.0], reset_pts=[False, True])
-    check("[1:v]setpts=PTS-STARTPTS," in fc and "[0:v]setpts" not in fc, "reset only on the window input")
+    check(render.item_input_args(items) == ["-i", "a.mp4", "-i", "b.mp4"], "whole-file item args")
+    check(render.item_prefixes(items, "30000/1001") is None, "whole files get no extra filters")
+    items[1].window = Window(0.25, 60 * FR, 60)
+    check(render.item_prefixes(items, "30000/1001") == [None, "setpts=PTS-STARTPTS,fps=30000/1001:eof_action=pass,trim=end_frame=60"],
+          "window filters")
+    check(render.item_duration(items[1]) == 60 * FR, "window duration must not be probed")
+    prefixes = render.item_prefixes(items, "30000/1001")
+    fc, _ = transitions.build_batch_video_fc([6.0, 2.0], ["fade"], "final", "4k", [1.0], zoom_vfs=[None, "crop=10:10:0:0"],
+                                             input_prefixes=prefixes)
+    check("[1:v]setpts=PTS-STARTPTS,fps=30000/1001:eof_action=pass,trim=end_frame=60,crop=10:10:0:0," in fc, "window filters precede zoom")
+    check("[0:v]setpts" not in fc, "window filters only on the window input")
     check(fc.count("settb=1/30000") == 2, "a batch with a window pins every input's timebase")
 
-    clips = [{"local_path": "C:/a.mp4", "in_ms": 0, "out_ms": 1000}]
-    base = {"transition": "crossfade"}
-    sig = render_cache.signature(clips, base, "4k", "final", "30000/1001")
-    check(render_cache.signature(clips, {**base, "trim_mode": "default"}, "4k", "final", "30000/1001") == sig,
-          "default trim_mode must not change the cache key")
-    check(render_cache.signature(clips, {**base, "trim_mode": "window"}, "4k", "final", "30000/1001") != sig,
-          "window route needs its own cache key")
-    if not old:
-        print("no --old checkout: graph and cache-key comparison with the previous code skipped")
-        return
-    new_graphs = graphs(transitions, with_reset_kwarg=True)
-    new_sig = sig
+
+def graphs(tmod):
+    """Every graph builder, on inputs without a window."""
+    zoom = ["crop=10:10:0:0,scale=20:20", None, None, None]
+    plan = tmod.CutPlan(0.5, [1.5, 0.0, 1.5], 0.5)
+    out = [
+        tmod.build_batch_video_fc([6.0, 5.0, 4.0, 6.0], ["fade"] * 3, "final", "4k", [1.5, 1.5, 1.5], zoom_vfs=zoom),
+        tmod.build_batch_video_fc([6.0, 5.0, 4.0, 6.0], ["fade"] * 3, "final", "1080p", [1.5, 0.0, 1.5]),
+        tmod.build_audio_only_fc([6.0, 5.0, 4.0, 6.0], [True] * 4, [1.0, 0.0, 0.5, 1.0], [1.5, 0.0, 1.5]),
+    ]
+    for transition in ("crossfade", "none"):
+        out.append(tmod.build_filter_complex(
+            ["a", "b", "c", "d"], [6.0, 5.0, 4.0, 6.0], [True] * 4, plan, transition=transition, mode="final",
+            output_resolution="4k", opening_transition="crossfade", closing_transition="dip_to_black", zoom_vfs=zoom))
+    out.append(tmod.build_filter_complex(["a"], [6.0], [True], tmod.CutPlan(0.0, [], 0.0), transition="none",
+                                         mode="final", output_resolution="4k"))
+    return out
+
+
+def test_graphs_unchanged(old: str):
+    new = graphs(transitions)
     for name in [m for m in sys.modules if m == "pipeline" or m.startswith("pipeline.")]:
         del sys.modules[name]
     sys.path.insert(0, old)
     old_t = importlib.import_module("pipeline.transitions")
-    old_c = importlib.import_module("pipeline.render_cache")
     check(Path(old_t.__file__).resolve().is_relative_to(Path(old).resolve()), "old checkout was not imported")
-    check(graphs(old_t) == new_graphs, "default-route filter graphs differ from the previous code")
-    check(old_c.signature(clips, base, "4k", "final", "30000/1001") == new_sig, "default cache key changed")
-    print("default route compared with the previous checkout")
+    check(graphs(old_t) == new, "filter graphs without a window input differ from the previous checkout")
+    print("graphs without window inputs compared with the previous checkout")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--work-dir", required=True)
-    ap.add_argument("--old", default="")
     ap.add_argument("--read-ffmpeg", default="ffmpeg")
+    ap.add_argument("--old", default="")
     args = ap.parse_args()
     work = Path(args.work_dir)
     work.mkdir(parents=True, exist_ok=True)
     test_cuts(work, args.read_ffmpeg)
-    test_default_route(args.old)
+    test_rate_mismatch(work, args.read_ffmpeg)
+    test_arguments()
+    if args.old:
+        test_graphs_unchanged(args.old)  # last: it swaps the imported pipeline package
+    else:
+        print("no --old checkout: graph comparison with previous code skipped")
     print("PASS" if not FAILS else f"FAILED: {len(FAILS)}")
     return 1 if FAILS else 0
 

@@ -1,12 +1,15 @@
 """
-pipeline/trim.py — Trim a normalised clip to [start_s, end_s].
+pipeline/trim.py -- cut a normalised clip or proxy to [start_s, end_s] without re-encoding
+the picture (#232).
 
-Re-encodes for frame-accurate trim (relies on FFmpeg's default accurate_seek
-during transcode; stream copy was removed — see #96, it silently included
-extra pre-in-point footage on non-keyframe-aligned trims). Uses -t (duration)
-not -to (end position) to avoid timestamp-base ambiguity with input-side seek
-+ transcode. Fallback if frame accuracy ever regresses: move -ss after -i
-(output/accurate seek) — slower but guaranteed exact.
+The video is stream-copied from the keyframe at or before the in-point into a "window" file
+and the exact cut is made in the final encode; only the audio is re-encoded. A window file is
+therefore LONGER than the clip: every consumer must read it with window_input_args() and take
+the clip length from the Window, never from probing the file.
+
+History: stream copy on its own silently included pre-in-point footage (#96), which is why the
+cut is made by seeking inside the window. The picture re-encode that replaced it (#96-#232)
+cost picture quality and export time, and often repeated the clip's first frame.
 """
 
 import logging
@@ -25,20 +28,15 @@ _KF_LOOKBACK_S = 12.0
 
 @dataclass
 class Window:
-    """#232 window route: how the render reads a stream-copied window file.
-
-    The file starts at the keyframe BEFORE the in-point, so every consumer must read it with
-    input -ss seek_s -t (see window_input_args) and take the clip length from dur_s, never
-    from a probe of the file.
-    """
-    seek_s: float
-    dur_s: float
-    frames: int
+    """How the render reads one trimmed clip's window file."""
+    seek_s: float   # input -ss: just before the clip's first frame
+    dur_s: float    # the clip's length (frames / film frame rate)
+    frames: int     # the clip's length in FILM frames
 
 
 def window_input_args(path: str, window: "Window | None") -> list:
     """ffmpeg input arguments for one render input. The ONLY place a window is turned into
-    arguments; without a window this is exactly ["-i", path] (today's route)."""
+    arguments; an input without a window (a card, an untrimmed clip) is just ["-i", path]."""
     if window is None:
         return ["-i", path]
     # -t is floored to the microsecond: rounding up could admit one extra frame when the
@@ -83,13 +81,13 @@ def _video_end(path: Path) -> float:
 def trim_window(clip_path: Path, start_s: float, end_s: float, out_path: Path, fps: float,
                 threads: "int | None" = None) -> Window:
     """
-    #232 window route (debug switch only): copy the video from the keyframe before start_s
-    without re-encoding, re-encode only the audio over the same range, and return how to read
-    the exact cut. The clip is ceil(duration x fps) frames from the first frame at or after
-    start_s (fewer only where the source ends first). Raises instead of ever returning a
-    window that cannot give that cut.
+    Write the window file for [start_s, end_s] of clip_path and return how to read it.
+
+    fps is the FILM frame rate: the clip is ceil(duration x fps) film frames from the first
+    source frame at or after start_s (fewer only where the source ends first). A source whose
+    own rate differs by rounding (30 vs 29.97) is converted in the render graph, which also
+    pins this frame count. Raises instead of ever returning a window that cannot give the cut.
     """
-    # Same 4-decimal rounding as trim(), so both routes pick the same first frame.
     start = float(f"{start_s:.4f}")
     duration_s = float(f"{end_s - start_s:.4f}")
     wanted = math.ceil(duration_s * fps - 1e-6)
@@ -126,13 +124,15 @@ def trim_window(clip_path: Path, start_s: float, end_s: float, out_path: Path, f
     # or after the in-point.
     cut_pts = packets[0][0] + offset
     kept = sorted(pts for pts, _ in packets if pts >= cut_pts - 1e-5)
-    frames = min(wanted, len(kept))
+    # What the kept source frames cover, counted in film frames.
+    step = (kept[-1] - kept[0]) / (len(kept) - 1) if len(kept) > 1 else 1.0 / fps
+    covered = max(1, math.floor(len(kept) * step * fps + 1e-3)) if kept else 0
+    frames = min(wanted, covered)
     if frames < 1 or (
         frames < wanted and start + wanted / fps <= _video_end(clip_path) - 1.0 / fps
     ):
         raise RuntimeError(
-            f"[trim-window] {clip_path.name}: window holds {len(kept)} of {wanted} frames "
-            f"from {start:.4f}s"
+            f"[trim-window] {clip_path.name}: window holds {covered} of {wanted} frames from {start:.4f}s"
         )
     # Seek to that frame itself (1 us early, so rounding can never skip it): picture and sound
     # then start at the same source instant. Input -ss counts from the FILE's start time (the
@@ -146,34 +146,3 @@ def trim_window(clip_path: Path, start_s: float, end_s: float, out_path: Path, f
         clip_path.name, start, keyframe, seek, frames, wanted,
     )
     return Window(seek_s=seek, dur_s=frames / fps, frames=frames)
-
-
-def trim(clip_path: Path, start_s: float, end_s: float, out_path: Path, threads: int | None = None) -> Path:
-    """
-    Trim clip_path to [start_s, end_s], frame-accurate (re-encode, not stream copy).
-    threads: optional -threads cap (used when running multiple trims in parallel,
-    e.g. render.py Step 2, to prevent CPU oversubscription — see normalise.py).
-    Returns out_path.
-    """
-    log.info("[trim] %s -> %.2fs–%.2fs", clip_path.name, start_s, end_s)
-    duration_s = end_s - start_s
-
-    cmd = [FFMPEG, "-y"]
-    if threads is not None:
-        cmd += ["-threads", str(threads)]
-    cmd += [
-        "-ss", f"{start_s:.4f}",
-        "-t", f"{duration_s:.4f}",
-        "-i", str(clip_path),
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-crf", "23",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "128k",
-        "-ar", "48000",
-        str(out_path),
-    ]
-    ffmpeg_run(cmd)
-
-    return out_path

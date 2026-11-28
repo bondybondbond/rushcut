@@ -59,7 +59,7 @@ from .transitions import (
     resolve_cuts,
     card_duration_s,
 )
-from .trim import Window, trim, trim_window, window_input_args  # partial-GOP trim_smart() (#104) explored and removed --
+from .trim import Window, trim_window, window_input_args  # partial-GOP trim_smart() (#104) explored and removed --
                           # 19-31% real-render regression under contention, see #104
 from .utils import FFMPEG, ffmpeg_run, ffmpeg_run_progress, ffprobe_json, get_duration, get_frame_size, has_audio, log_av_sync
 from .zoom import build_zoom_vf
@@ -95,8 +95,8 @@ class ClipItem:
     volume: float
     zoom_vf: "str | None"
     kind: str = "clip"
-    # #232 window route only: how to read `path`, and the clip's true length (the file is
-    # longer than the clip). None = read the whole file, probe its length (default route).
+    # #232, trimmed clips: `path` is a window file, longer than the clip -- this says how to
+    # read it and how long the clip is. None = read the whole file and probe its length.
     window: "Window | None" = None
 
 
@@ -126,11 +126,15 @@ def item_input_args(items: "list[ClipItem]", to_path=str) -> list:
     return [a for it in items for a in window_input_args(to_path(it.path), it.window)]
 
 
-def item_resets(items: "list[ClipItem]") -> "list[bool] | None":
-    """Which video inputs need their timestamps reset (window inputs). None when no item does,
-    which leaves the default route's filter graphs untouched."""
-    flags = [it.window is not None for it in items]
-    return flags if any(flags) else None
+def item_prefixes(items: "list[ClipItem]", fps_raw: str) -> "list[str | None] | None":
+    """First video filters of each window input: restart timestamps at 0 (before anything
+    time-based, such as zoom), bring it to the film rate and hold it to exactly the clip's
+    frames. None for inputs read whole, and None altogether when no input is a window."""
+    chains = [
+        f"setpts=PTS-STARTPTS,fps={fps_raw}:eof_action=pass,trim=end_frame={it.window.frames}" if it.window else None
+        for it in items
+    ]
+    return chains if any(chains) else None
 
 # Progress bar stage weights (#12) — empirical buckets from render-timing-log.jsonl,
 # NOT live-derived from a single render (would overfit to one project's clip count/
@@ -881,13 +885,11 @@ def run_pipeline(
     report_stage("Trimming clips...", step_key="trim")
     t0 = time.time()
 
-    # #232: debug-only window route (stream-copy video, cut in the final encode).
-    use_window = config.get("trim_mode") == "window"
-    windows: "list[Window | None]" = [None] * n_clips  # moved onto ClipItem below
+    # #232: each trimmed clip becomes a window file (picture stream-copied, cut in the final
+    # encode); its read instructions move onto ClipItem below.
+    windows: "list[Window | None]" = [None] * n_clips
 
     if trim_active:
-        if use_window:
-            log.info("[render] Step 2: trim_mode=window (stream-copy windows, no video re-encode)")
         log.info("[render] Step 2: trim (user overrides: %s, silence_removal: %s)",
                  has_user_trims, config.get("silence_removal", False))
         trimmed = list(current_paths)  # default: passthrough (overwritten below for trim jobs)
@@ -939,12 +941,9 @@ def run_pipeline(
                     trim_counts["started"] += 1
                     report_stage(_trim_label(), step_key="trim")
                 out = tmp / f"trim_{i}.mp4"
-                if use_window:
-                    windows[i] = trim_window(p, start, end, out, _fps_float(target_fps_raw),
-                                             threads=threads_per_worker)
-                    trimmed[i] = out
-                else:
-                    trimmed[i] = trim(p, start, end, out, threads=threads_per_worker)
+                windows[i] = trim_window(p, start, end, out, _fps_float(target_fps_raw),
+                                         threads=threads_per_worker)
+                trimmed[i] = out
 
             with ThreadPoolExecutor(max_workers=MAX_PARALLEL_TRIM) as pool:
                 futures = [
@@ -1326,7 +1325,7 @@ def run_pipeline(
             vfc, v_out_b = build_batch_video_fc(
                 bdurs, bnames, mode, output_resolution, bcuts, zoom_vfs=bzoom,
                 target_fps_raw=target_fps_raw, clip_tbn_str=_fps_to_tbn(target_fps_raw),
-                reset_pts=item_resets(bitems),
+                input_prefixes=item_prefixes(bitems, target_fps_raw),
             )
 
             # Drop the leading (pre-window) part INSIDE the filter graph -- a
@@ -1752,7 +1751,7 @@ def run_pipeline(
             target_fps_raw=target_fps_raw,
             clip_tbn_str=_fps_to_tbn(target_fps_raw),
             zoom_vfs=zoom_vfs,
-            reset_pts=item_resets(items),
+            input_prefixes=item_prefixes(items, target_fps_raw),
         )
         # V4.1: no loudnorm fused here -- Step 5 output is the clean, cacheable
         # intermediate; loudnorm is deferred to the final _apply_audio_treatment.

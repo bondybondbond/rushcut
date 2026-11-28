@@ -35,7 +35,7 @@ log = logging.getLogger(__name__)
 # short-lived _CACHE_VER=2 + `animation` signature field wrote cache entries
 # during that work; the bump is retained so those entries are orphaned rather
 # than risking a stale hit. The signature payload no longer carries `animation`.
-_CACHE_VER = 6  # #284: transition length is per cut (5 = #190 card length rule)
+_CACHE_VER = 7  # #232: trimmed clips are cut in the final encode (6 = #284 per-cut transitions)
 
 _PRUNE_KEEP = 20
 _PRUNE_MAX_AGE_DAYS = 7
@@ -115,10 +115,6 @@ def signature(clips, config, output_resolution, mode, target_fps_raw) -> str:
         ],
         "clips": clip_sig,
     }
-    # #232 debug-only trim route: keyed only when set, so default-route cache keys are
-    # unchanged while the two routes can never reuse each other's film.
-    if config.get("trim_mode") == "window":
-        payload["trim_mode"] = "window"
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
 

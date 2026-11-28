@@ -12,7 +12,9 @@ Run from WSL (needs an NTFS work dir for the manifest):
       [--only name,name] [--old <checkout of the previous pipeline's parent dir>]
 
 --old runs the long-clip control film through BOTH pipelines and requires identical decoded
-video and audio, and shows the old pipeline failing the reported case (negative control).
+video and audio. Where the previous checkout cuts clips differently (before #232, when trimmed
+clips were re-encoded) the films are expected to differ and identity is not checked. Against a
+checkout from before #284 it also shows the old pipeline failing the reported case.
 """
 import argparse
 import hashlib
@@ -30,7 +32,6 @@ COL = {"card": (255, 39, 255), "red": (255, 0, 0), "green": (0, 255, 0), "blue":
        "orange": (255, 128, 0), "violet": (128, 0, 255)}
 ORDER = ["red", "green", "blue", "yellow", "cyan", "white", "grey", "orange", "violet"]
 TOL = 12  # colour tolerance: a second-generation encode drifts ~9 levels; 12 admits < 5 % of a fade
-TRIM_MODE = ""  # --trim-mode window: #232 stream-copy trim route (debug switch)
 SIZES = {"draft": (640, 360), "1080p": (1920, 1080), "4k": (3840, 2160)}
 
 
@@ -69,6 +70,9 @@ CASES = {
     "shuffle": film([6, 2.302, 1.0, 6, 6, 0.4, 6], shuffle_between=True),
     # lengths just either side of the hard-cut floor and the 4.5 s full-fade threshold
     "near_floor": film([6, 0.80, 6, 0.77, 6, 0.76, 6, 4.47, 6, 4.49, 6, 0.81, 0.9]),
+    # #232: untrimmed clips (None) are read whole and share graphs with trimmed (window) clips and cards
+    "mixed_untrimmed": film([6, None, 2.302, None, 6, None, 6, 1.0, None], cards=[0, 3], zoom={1: "medium", 2: "kb_in_1.5_slow"}, **OC),
+    "mixed_untrimmed_mono": film([None, 2.302, None], cards=[1]),
     # a zoom chain next to a hard cut and feeding the following fade (#137 timebase class)
     "zoom_hard_mono": film([6, 0.4, 6, 6], zoom={0: "medium", 2: "kb_in_1.5_slow", 3: "kb_out_1.5_fast"}),
     "zoom_hard_seg": film([6, 0.4, 6, 2.302, 6, 0.4, 6, 6],
@@ -95,7 +99,8 @@ def render(root: Path, work: Path, name: str, spec: dict, res: str):
         if not f.exists():
             make_clip(f, colour, w, h)
         clips.append({"id": f"c{i}", "filename": f.name, "local_path": win(f), "duration_ms": 8000,
-                      "in_ms": 0, "out_ms": int(round(secs * 1000)), "include": 1, "clip_volume": 1.0,
+                      "in_ms": None if secs is None else 0,
+                      "out_ms": None if secs is None else int(round(secs * 1000)), "include": 1, "clip_volume": 1.0,
                       "zoom_mode": spec.get("zoom", {}).get(i, "none"), "width": w, "height": h,
                       "has_audio": True})
     cards = []
@@ -103,8 +108,6 @@ def render(root: Path, work: Path, name: str, spec: dict, res: str):
         cards.append({"text": "T", "color": "#FF00FF", "position": pos - len(cards)})
     settings = {**spec["settings"], "output_resolution": "4k" if res == "4k" else "1080p",
                 "music_mood": "none", "cards": cards}
-    if TRIM_MODE:
-        settings["trim_mode"] = TRIM_MODE
     run_dir = work / f"run_{name}"
     shutil.rmtree(run_dir, ignore_errors=True)
     run_dir.mkdir(parents=True)
@@ -170,10 +173,14 @@ def run_case(name: str, spec: dict, work: Path, res: str, root: Path = ROOT, kee
         problems.append("segmented render fell back")
     if "[cache] HIT" in log:
         problems.append("render cache hit: nothing was rendered")
-    if TRIM_MODE == "window" and root == ROOT and "[trim-window]" not in log:
-        problems.append("window trim route did not run")
+    if root == ROOT and "[trim-window]" not in log:
+        problems.append("no clip was cut through a window file")
     drifts = [int(x) for x in re.findall(r"drift=(\d+) frame", log)]
-    if any(d > 0 for d in drifts):
+    # An untrimmed clip's length is probed from its file, which can sit one frame from its video
+    # stream: the open/close check then reads 1 frame of drift (measured identical before #232;
+    # the render itself fails above 1). Films with every clip trimmed must show none.
+    allowed = 1 if any(secs is None for _, secs in spec["clips"]) else 0
+    if any(d > allowed for d in drifts):
         problems.append(f"drift {drifts}")
     # A film with transitions and more than 4 elements MUST have taken the segmented path and
     # reported drift: a renamed log line or a quiet single-graph render is not a pass.
@@ -190,6 +197,7 @@ def run_case(name: str, spec: dict, work: Path, res: str, root: Path = ROOT, kee
     n, own, last = own_times(out, colours + (["card"] if spec["cards"] else []))
     report = []
     for colour, secs in spec["clips"]:
+        secs = 8.0 if secs is None else secs  # untrimmed: the whole 8 s source
         if colours.count(colour) > 1:
             continue
         need = min(1.5, secs / 2)
@@ -225,13 +233,7 @@ def main() -> int:
     ap.add_argument("--res", choices=list(SIZES), default="draft")
     ap.add_argument("--only", default="")
     ap.add_argument("--old", default="", help="parent dir holding the previous pipeline/ (and fonts/)")
-    ap.add_argument("--trim-mode", choices=["", "window"], default="",
-                    help="#232 route under test; do not combine with --old (films are meant to differ)")
     a = ap.parse_args()
-    global TRIM_MODE
-    TRIM_MODE = a.trim_mode
-    if TRIM_MODE and a.old:
-        ap.error("--trim-mode and --old cannot be combined")
     work = Path(a.work_dir)
     work.mkdir(parents=True, exist_ok=True)
     names = [x for x in a.only.split(",") if x] or [k for k, v in CASES.items() if a.res != "draft" or not v["zoom"]]
@@ -257,15 +259,22 @@ def main() -> int:
         if old_sig is None:
             print("control: the previous pipeline did not render (is fonts/ next to its pipeline/?)")
             return 1
-        same = new_sig == old_sig
-        print(f"control (all >= 4.5 s) vs previous pipeline: frames {new_sig[2]} vs {old_sig[2]}, "
-              f"video identical={new_sig[0] == old_sig[0]} audio identical={new_sig[1] == old_sig[1]}")
-        if not same:
-            failed.append("control differs from the previous pipeline")
-        neg = run_case("negative_control_old", CASES["reported"], work, a.res, root=Path(a.old))[0]
-        print(f"negative control: previous pipeline on the reported case failed as expected={bool(neg)}")
-        if not neg:
-            failed.append("negative control did not fail")
+        old_pipeline = Path(a.old) / "pipeline"
+        if "def trim(" in (old_pipeline / "trim.py").read_text():
+            print(f"control vs previous pipeline: frames {new_sig[2]} vs {old_sig[2]}; the previous checkout re-encodes "
+                  "trimmed clips (before #232), so the films are expected to differ -- identity not checked")
+        else:
+            print(f"control (all >= 4.5 s) vs previous pipeline: frames {new_sig[2]} vs {old_sig[2]}, "
+                  f"video identical={new_sig[0] == old_sig[0]} audio identical={new_sig[1] == old_sig[1]}")
+            if new_sig != old_sig:
+                failed.append("control differs from the previous pipeline")
+        if "def resolve_cuts(" in (old_pipeline / "transitions.py").read_text():
+            print("negative control skipped: the previous checkout already has per-cut transition lengths (#284)")
+        else:
+            neg = run_case("negative_control_old", CASES["reported"], work, a.res, root=Path(a.old))[0]
+            print(f"negative control: previous pipeline on the reported case failed as expected={bool(neg)}")
+            if not neg:
+                failed.append("negative control did not fail")
     shutil.rmtree(work, ignore_errors=True)
     print("PASS" if not failed else f"FAIL: {failed}")
     return 0 if not failed else 1
