@@ -61,6 +61,7 @@
     "@wdio/spec-reporter": "^9.27.0",
     "eslint": "^9",
     "tailwindcss": "^4",
+    "tsx": "^4.21.0",
     "typescript": "^5",
     "vite": "^6",
     "webdriverio": "^9.27.0"
