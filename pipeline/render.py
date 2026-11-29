@@ -32,6 +32,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from pathlib import Path
 
 import subprocess
@@ -1228,7 +1229,7 @@ def run_pipeline(
     # ffmpeg xfade semantics (output_duration = offset + second_stream_duration)
     # adds ZERO frames beyond the inner segment's own length -- the old
     # `total_after_open = inner_duration + 0.1` assumption in
-    # transitions.py was wrong for the offset=0 case. Measured: open
+    # transitions.py was wrong for the offset=0 case (removed in #291). Measured: open
     # delta=0 (not the assumed +3), close delta=4 (not the assumed +3).
     # Tying the guardrail to real measured deltas sidesteps re-deriving a
     # fragile xfade-duration formula and instead verifies concat integrity,
@@ -1615,11 +1616,22 @@ def run_pipeline(
         # from video.
         mux_target = output
         if a_out_lbl:
+            # #291: the sound is fitted to the picture's MEASURED length in its last pass
+            # (silence pad + exact trim) and muxed without -shortest. With -shortest a sound a
+            # few ms short (closing picture tail 4 frames vs sound tail 0.1 s, plus AAC rounding)
+            # cut the picture, and the #114 drift guard aborted the render; the old 0.1 s
+            # opening delay used to hide this whenever an opening fade was on.
+            film_s = float(Fraction(_probe_frame_count(video_full)) / Fraction(target_fps_raw))
+            fit = f"apad=whole_dur={film_s:.6f},atrim=0:{film_s:.6f}"
             audio_full = seg_tmp / "u1g_audio_full.m4a"
             in_args = item_input_args(items)
+            if needs_open_close:
+                full_fc, full_map = afc, a_out_lbl
+            else:
+                full_fc, full_map = f"{afc}; {a_out_lbl}{fit}[afit]", "[afit]"
             ffmpeg_run(
                 [FFMPEG, "-y"] + in_args
-                + ["-filter_complex", afc, "-map", a_out_lbl, "-vn",
+                + ["-filter_complex", full_fc, "-map", full_map, "-vn",
                    "-c:a", "aac", "-b:a", "128k", "-ar", "48000", str(audio_full)]
             )
             if needs_open_close:
@@ -1630,13 +1642,14 @@ def run_pipeline(
                 audio_full_oc = seg_tmp / "u1g_audio_full_oc.m4a"
                 ffmpeg_run([
                     FFMPEG, "-y", "-i", str(audio_full),
-                    "-filter_complex", oc_afc, "-map", oc_amap,
+                    "-filter_complex", f"{oc_afc}; {oc_amap}{fit}[afit]", "-map", "[afit]",
                     "-c:a", "aac", "-b:a", "128k", "-ar", "48000", str(audio_full_oc),
                 ])
                 audio_full = audio_full_oc
+            log.info("[U1g] sound fitted to picture length %.6fs (#291)", film_s)
             ffmpeg_run([
                 FFMPEG, "-y", "-i", str(video_full), "-i", str(audio_full),
-                "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", "-shortest", str(mux_target),
+                "-map", "0:v:0", "-map", "1:a:0", "-c", "copy", str(mux_target),
             ])
         else:
             ffmpeg_run([FFMPEG, "-y", "-i", str(video_full), "-c", "copy", str(mux_target)])

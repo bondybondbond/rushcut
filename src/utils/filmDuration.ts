@@ -169,22 +169,25 @@ export function layoutFilm(inFilm: Clip[], tc: TransitionConfig, placedCards: Pl
   return { elements, openMs: cuts.openMs, closeMs: cuts.closeMs };
 }
 
-/** Net film time each active fade from / to black adds in the render. */
+/**
+ * Net film time the CLOSING fade to black adds in the render (a 0.1 s black, silent tail).
+ * The opening fade adds none: it fades the first element in from black at offset 0 (#291 --
+ * until then the opening's sound was 0.1 s longer than its picture, and this was counted).
+ */
 export const BLACK_FADE_NET_MS = 100;
 
 /**
  * Effective DISPLAYED runtime after subtracting every cut's overlap -- mirrors the pipeline
  * telescoping math (#62/#63/#284). This is the value shown to the user as the film runtime,
  * NOT the absolute rendered-file duration (backend/music truth is get_duration(output)).
- * Text cards are real elements of the same chain; each fade to/from black nets +0.1 s.
+ * Text cards are real elements of the same chain; the closing fade to black nets +0.1 s.
  */
 export function effectiveFilmMs(inFilm: Clip[], tc: TransitionConfig, placedCards: PlacedCard[] = []): number {
   // Guard: no footage clips -> just the card seconds (an all-empty manifest errors in
   // start_job anyway, so this is purely defensive).
   if (inFilm.length === 0) return placedCards.length * CARD_PLAIN_MS;
-  const { elements, openMs, closeMs } = layoutFilm(inFilm, tc, placedCards);
+  const { elements, closeMs } = layoutFilm(inFilm, tc, placedCards);
   let total = elements.reduce((sum, e) => sum + e.nativeMs - e.fadeOutMs, 0);
-  if (openMs > 0) total += BLACK_FADE_NET_MS;
   if (closeMs > 0) total += BLACK_FADE_NET_MS;
   return Math.max(0, total);
 }

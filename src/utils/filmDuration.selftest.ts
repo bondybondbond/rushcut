@@ -76,9 +76,11 @@ check("card keeps the same visible time between unequal cuts",
   const x = tc({ between: "crossfade" });
   check("all >= 4.5s: every cut 1500", layoutFilm(film, x, []).elements.slice(0, -1).every((e) => e.fadeOutMs === 1500));
   check("all >= 4.5s: runtime = naive - 3 x 1500", effectiveFilmMs(film, x, []) === 36_000 - 4_500);
-  check("all >= 4.5s with opening card + open/close: 36000 + 4500 - 4 x 1500 + 200",
+  check("all >= 4.5s with opening card + open/close: 36000 + 4500 - 4 x 1500 + 100 (closing tail only, #291)",
     effectiveFilmMs(film, tc({ between: "crossfade", opening: "crossfade", closing: "crossfade" }), [card("k", "a")])
-      === 36_000 + 4_500 - 6_000 + 200);
+      === 36_000 + 4_500 - 6_000 + 100);
+  check("opening fade alone adds no film time (#291)",
+    effectiveFilmMs(film, tc({ between: "crossfade", opening: "crossfade" }), []) === 36_000 - 4_500);
 }
 
 // --- one short clip changes only its own two cuts ---------------------------

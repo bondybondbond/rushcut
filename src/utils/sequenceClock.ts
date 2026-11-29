@@ -75,8 +75,8 @@ export interface Sequence {
  *
  * Telescoping rule: every element loses its own outgoing cut off its tail. `totalMs` therefore
  * == the telescoped, card-inclusive runtime -- NOT the display label value from
- * `effectiveFilmMs`, which additionally nets +100ms per open/close-to-black transition (a
- * black-fade artifact the preview does not traverse). Use `effectiveFilmMs` for the runtime
+ * `effectiveFilmMs`, which additionally nets +100ms for a closing fade to black (the render's
+ * black tail, which the preview does not traverse; the opening fade nets nothing, #291). Use `effectiveFilmMs` for the runtime
  * LABEL; use `Sequence.totalMs` for the playback CLOCK domain.
  */
 export function buildSequence(
@@ -505,7 +505,7 @@ export function playbackTotalFromEffective(
   tc: TransitionConfig,
   placedCards: PlacedCard[],
 ): number {
-  const { openMs, closeMs } = layoutFilm(inFilm, tc, placedCards);
-  const black = (openMs > 0 ? BLACK_FADE_NET_MS : 0) + (closeMs > 0 ? BLACK_FADE_NET_MS : 0);
+  const { closeMs } = layoutFilm(inFilm, tc, placedCards);
+  const black = closeMs > 0 ? BLACK_FADE_NET_MS : 0; // #291: only the closing fade nets time
   return effectiveFilmMs(inFilm, tc, placedCards) - black;
 }

@@ -1703,3 +1703,17 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 **Run it:** `python3 pipeline/_test_window_trim.py --work-dir <scratch> [--old <previous checkout>] [--read-ffmpeg <ffmpeg.exe>]`; `_test_short_clips.py`.
 **Supersedes:** older entries about the per-clip trim re-encode and its cost (#96, #99, #104, and the Step 2 progress notes) describe `trim()`, which no longer exists.
 **Mixed frame rates (found before promotion):** a source whose rate differs from the film's only by rounding (30 vs 29.97) passes the proxy gate, and a time-based read then yields up to two frames more than planned. The window chain pins it: `setpts`, `fps=<film>:eof_action=pass`, `trim=end_frame=N`. Without `eof_action=pass` Linux ffmpeg 6.1 drops the last frame of a cut that ends at the source's end.
+
+---
+
+## FFmpeg — a fade-from-black built as `acrossfade` from silence delays ALL the sound by (silence length - fade length) (#291)
+
+**Problem:** `acrossfade` has no offset: its second input starts at `len(first) - d`. A silence source padded "for safety" (`open_dur + 0.1`) put the film's sound 100 ms behind the picture for the whole film, while the matching `xfade ... offset=0` added no frames to the picture.
+**Solution:** make the opening silence exactly `d` (probed on FFmpeg 6.1.1 and 8.0.1: shift 0.0 ms, length unchanged, also for non-integer-sample `d`). Prove sync with a flash + click clap film (`pipeline/_test_av_sync.py`), not with stream durations.
+
+---
+
+## Pipeline — `-c copy -shortest` on the segmented mux let a slightly short sound cut the picture; an unrelated timing bug was hiding it (#291)
+
+**Problem:** the closing fade adds 4 frames to the picture but 0.1 s to the sound, so with AAC rounding the sound ended a few ms early, `-shortest` cut the picture and the #114 drift guard aborted the render. The 0.1 s opening-fade delay made the sound longer whenever an opening fade was on, so only close-only films failed until that delay was fixed.
+**Solution:** fit the sound's last pass to the picture's measured length (`apad=whole_dur=L,atrim=0:L`, L = probed frames / exact fps fraction) and mux without `-shortest`. When removing a timing error, re-test every combination: a compensating error may stop compensating.

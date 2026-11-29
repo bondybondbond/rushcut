@@ -529,9 +529,11 @@ def build_open_close_post_fc(
             f"xfade=transition={open_name}:duration={open_dur:.4f}:offset=0"
             f"{v_after_open}"
         )
-        total_after_open = inner_duration + 0.1  # open_black - open_dur
+        # #291: offset=0 adds no frames; the black source's +0.1 s is unused padding.
+        total_after_open = inner_duration
         if has_audio:
-            parts.append(f"aevalsrc=0:c=stereo:d={open_black:.4f}:s=48000[abo]")
+            # #291: silence exactly the fade length, or the inner audio starts late.
+            parts.append(f"aevalsrc=0:c=stereo:d={open_dur:.4f}:s=48000[abo]")
             parts.append(f"[abo]{a_inner}acrossfade=d={open_dur:.4f}{a_after_open}")
     else:
         v_after_open = v_inner
@@ -583,7 +585,10 @@ def build_open_close_audio_fc(
 
     a_after_open = "[awrap]" if has_close else "[aout]"
     if has_open:
-        parts.append(f"aevalsrc=0:c=stereo:d={open_dur + 0.1:.4f}:s=48000[abo]")
+        # #291: silence EXACTLY the fade length -- acrossfade starts [0:a] at len(silence) - d,
+        # so the old +0.1 s delayed the whole film's sound 100 ms behind the picture. The closing
+        # silence keeps its +0.1 s: it matches the closing picture's 0.1 s black tail.
+        parts.append(f"aevalsrc=0:c=stereo:d={open_dur:.4f}:s=48000[abo]")
         parts.append(f"[abo]{a_inner}acrossfade=d={open_dur:.4f}{a_after_open}")
     else:
         a_after_open = a_inner
@@ -814,12 +819,15 @@ def build_filter_complex(
             f"xfade=transition={open_name}:duration={cuts.open_s:.4f}:offset=0"
             f"{v_after_open}"
         )
-        total_after_open = total_between + 0.1  # open_black - cuts.open_s = 0.1
+        # #291: an offset=0 xfade adds no frames (output = offset + second input), so the
+        # content length is unchanged; the black source's +0.1 s is unused padding.
+        total_after_open = total_between
         if any_audio:
-            # Inline silence for opening black frame audio
+            # #291: silence EXACTLY the fade length -- acrossfade starts the second input at
+            # len(first) - d, so any extra silence delays the whole film's sound by that much.
             a_after_open = "[awrap]" if has_close else "[aout]"
             all_parts.append(
-                f"aevalsrc=0:c=stereo:d={open_black:.4f}:s=48000[abo]"
+                f"aevalsrc=0:c=stereo:d={cuts.open_s:.4f}:s=48000[abo]"
             )
             all_parts.append(
                 f"[abo]{a_inner}acrossfade=d={cuts.open_s:.4f}{a_after_open}"
@@ -836,6 +844,10 @@ def build_filter_complex(
         # +0.1s buffer: xfade offset must be < input duration.
         close_black = cuts.close_s + 0.1
         closing_offset = total_after_open - cuts.close_s
+        log.info(
+            "[transitions] open=%.4fs close=%.4fs content=%.4fs closing_offset=%.4fs",
+            cuts.open_s if has_open else 0.0, cuts.close_s, total_after_open, closing_offset,
+        )
         all_parts.append(
             f"color=c=black:s={scale_w}x{scale_h}:d={close_black:.4f}:r={target_fps_raw},settb={clip_tbn_str}[sv_bclose]"
         )

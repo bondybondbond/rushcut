@@ -72,7 +72,8 @@ const D = clip("d", 0, 6_000);
 //       contract (holds for every n).
 //   (b) for n>=2, or n==1 with at least one card (#243: cards are elements, so
 //       effectiveFilmMs and the render count them), that also
-//       equals effectiveFilmMs minus the +100ms/black-fade net. Only n==1 with NO card is
+//       equals effectiveFilmMs minus the closing fade's +100ms black tail (#291: the opening
+//       nets nothing). Only n==1 with NO card is
 //       skipped (nothing to overlap).
 {
   // Independent strip-total recompute. Every clip here is longer than 4.5s, so (#284) each cut
