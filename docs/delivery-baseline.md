@@ -363,3 +363,4 @@ u = unknown.
 | D287 | #287 #16 | product | 2026-11-23 | forward | 4 | unknown | 38 | 232 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D284 | #284 | product | 2026-11-25 | forward | 0 | 0 | 70 | 453 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D232 | #232 | product | 2026-11-28 | forward | 2 | 2 | 177 | 1622 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
+| D291 | #291 | product | 2026-11-29 | forward | 1 | 1 | 24 | 681 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
