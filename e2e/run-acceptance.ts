@@ -2,7 +2,7 @@
  * run-acceptance.ts (#237) -- ONE command for the mechanical acceptance run.
  *
  *   pnpm accept -- --clips <folder> [--res 4k|1080p] [--out <dir>] [--break stale-proxy]
- *                  [--cuts 20] [--sources 6] [--short 3:2000,6:900] [--keep]
+ *                  [--cuts 20] [--sources 6] [--short 3:2000,6:900] [--fades] [--keep]
  *
  * --clips   folder of raw footage (read-only; only stream-copy excerpts are ever written).
  *           Also taken from RC_ACCEPT_CLIPS. Never committed anywhere.
@@ -13,6 +13,7 @@
  *           (A deleted proxy is not a valid control: the app regenerates it before rendering.)
  * --short   position:milliseconds pairs: cut number `position` (0-based film order) is that long instead
  *           of 4500 ms (#284: short clips on the render's batch boundaries are positions 3, 6, 9, ...).
+ * --fades   also set the film's opening and closing fade (dip to black) in Arrange (#291).
  * --keep    leave the QA root (DB, proxies, logs, excerpts) for a post-mortem.
  *
  * Exit code: 0 PASS or WARN, 1 on any FAIL, a run error, or a missing verdict. No retries.
@@ -84,6 +85,7 @@ const env = {
   RC_ACCEPT_SHORT: arg("short") ?? "",
   RC_ACCEPT_RUNID: runId,
   RC_ACCEPT_KEEP: keep ? "1" : "",
+  RC_ACCEPT_FADES: arg("fades") !== undefined ? "1" : "",
 };
 
 const logFd = fs.openSync(path.join(out, "wdio.log"), "w");

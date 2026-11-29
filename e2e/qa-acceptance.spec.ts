@@ -35,6 +35,7 @@ const ENV = {
   short: process.env.RC_ACCEPT_SHORT ?? "",   // #284: "position:ms,..." cuts shorter than CUT_MS
   runId: process.env.RC_ACCEPT_RUNID ?? "run",
   keep: process.env.RC_ACCEPT_KEEP === "1",
+  fades: process.env.RC_ACCEPT_FADES === "1",   // #291: opening + closing dip to black
 };
 // Set by wdio.qa.conf.ts before() AFTER this module loads, so they are read inside the test.
 let QA_ROOT = "";
@@ -95,7 +96,7 @@ describe("#237 reusable acceptance run", function () {
       res: ENV.res, cutCount: ENV.cuts, runStartMs, proxies: [] as ProxyProbe[], timingRows: [],
       jobLog: null, jobLogMtimeMs: null, analysis: null, output: null, wallRenderS: null,
       trimmerFirstFrameMs: null, trimmerSignal: null, expectSegmented: ENV.cuts > 4,   // the spec always picks crossfade, and the product segments any crossfade film of more than 4 clips
-      ctx: { proxies: "cold", cache: "cold", transition: "crossfade", zoom: false },
+      ctx: { proxies: "cold", cache: "cold", transition: "crossfade", fades: ENV.fades, zoom: false },
     };
     let phaseError: Error | null = null;
     let jobId = "";
@@ -265,6 +266,13 @@ describe("#237 reusable acceptance run", function () {
         const chip = await $('[data-testid="chip-transition-crossfade"]');
         await chip.waitForExist({ timeout: 10_000 });
         await chip.click();
+        if (ENV.fades) {
+          for (const id of ["chip-opening-dip_to_black", "chip-closing-dip_to_black"]) {
+            const c = await $(`[data-testid="${id}"]`);
+            await c.waitForExist({ timeout: 10_000 });
+            await c.click();
+          }
+        }
         await $('[data-testid="tab-sound"]').click();
         await browser.waitUntil(async () => (await browser.getUrl()).includes("/sound/"), { timeout: 10_000, interval: 200 });
         // Arrange is configured, so the Render tab raises no native confirm (which CDP cannot dismiss).
