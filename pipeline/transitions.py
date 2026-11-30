@@ -19,7 +19,7 @@ Key constraints (from CLAUDE.md + plan fixes):
           1.5s late at every cut after the first, accumulating each xfade_dur.)
 - M2 additions:
   - "wipe" -> transition=wipeleft  (horizontal wipe left)
-  - "zoom" -> transition=zoomin    (zoom-in xfade)
+  - "zoom" -> transition=fade      (renders as a crossfade; zoomin was unusable, #299)
   - shuffle_between=True: draw a random xfade type per cut (seed from the render
     cache's stable signature, not job_id, so identical clip-set+settings reproduce
     the same shuffle order across renders and can hit the render cache -- #83)
@@ -44,9 +44,10 @@ _TRANSITION_MAP = {
     # TODO: FFmpeg "zoomin" xfade zooms all the way into a narrow pixel band — unusable.
     # Fallback to "fade" until a proper gentle zoom is implemented via zoompan filter chain.
     "zoom":       "fade",
-    "barn_door":  "squeezev",
     "band_wipe":  "hrslice",
 }
+# #286: "barn_door" (squeezev) REMOVED (owner 2026-11-22). The app reads a saved one as crossfade;
+# an unknown name here falls back to "fade" too. Do not re-add without a new product decision.
 
 # Pool used by shuffle mode — excludes "none" (shuffle implies a visible transition).
 # RULE: only add members that have been QA'd at 4K on real footage (3-frame extract per transition).
@@ -55,7 +56,6 @@ _TRANSITION_MAP = {
 #   fadeblack   CLEAN  -- dip to near-black at mid
 #   wipeleft    CLEAN  -- clean horizontal wipe
 #   wipedown    CLEAN  -- clean vertical wipe
-#   squeezev    CLEAN  -- clean barn-door squeeze
 #   hrslice     CLEAN  -- segment renders correctly; any green-screen is the #64 mixed-encoder-concat
 #                         artifact (libx264/AMF boundary), not hrslice itself
 # Do NOT add: hblur -- heavy horizontal blur on fast-motion 4K looks like corruption.
@@ -65,8 +65,10 @@ _TRANSITION_MAP = {
 # real footage; user preferred plain Crossfade. No longer in _TRANSITION_MAP -- do not re-add
 # without a new product decision.
 # Note: "zoomin" excluded -- FFmpeg zoomin zooms to a pixel band; too extreme. Re-add when fixed.
-# SYNC: keep in sync with SHUFFLE_POOL in src/pages/Arrange.tsx (same members, different names).
-_SHUFFLE_POOL = ["fade", "fadeblack", "wipeleft", "wipedown", "squeezev", "hrslice"]
+# SYNC: keep in sync with SHUFFLE_POOL in src/pages/Arrange.tsx (different names; its "zoom" is
+# "fade" here, #299). Guard: pipeline/_test_transition_list.py. A pool change needs a
+# render_cache._CACHE_VER bump: the cache signature does not hold the pool.
+_SHUFFLE_POOL = ["fade", "fadeblack", "wipeleft", "wipedown", "hrslice"]
 
 XFADE_DUR = 1.5  # seconds -- the longest any single cut can be
 

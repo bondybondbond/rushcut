@@ -4,7 +4,10 @@ import { projectCache } from "@/utils/projectCache";
 
 export const VALID_MOODS = ["none", "cinematic", "upbeat", "chill", "electronic", "custom"] as const;
 export const VALID_VOLUMES = ["subtle", "balanced", "prominent"] as const;
-export const VALID_TRANSITIONS = ["none", "crossfade", "dip_to_black", "wipe", "wipe_down", "zoom", "barn_door", "band_wipe"] as const;
+export const VALID_TRANSITIONS = ["none", "crossfade", "dip_to_black", "wipe", "wipe_down", "zoom", "band_wipe"] as const;
+/** Removed transitions that saved projects may still name, and what they read as now.
+ *  #286 (owner 2026-11-30): Barn door -> Crossfade. */
+const RETIRED_TRANSITIONS: Record<string, TransitionValue> = { barn_door: "crossfade" };
 export const VALID_FADE_OUTS = ["none", "2s", "5s"] as const;
 
 /** Shape stored in rc_transition_${projectId} since M2. Pre-M2 stored a plain string. */
@@ -13,6 +16,13 @@ export interface TransitionConfig {
   opening: TransitionValue;
   closing: TransitionValue;
   shuffleBetween: boolean;
+}
+
+/** A saved value as a current transition. Retired names are mapped BEFORE the allow-list
+ *  check, or they would silently read as "none". */
+function toTransition(saved: unknown): TransitionValue {
+  const val = typeof saved === "string" ? (RETIRED_TRANSITIONS[saved] ?? saved) : "";
+  return (VALID_TRANSITIONS as readonly string[]).includes(val) ? (val as TransitionValue) : "none";
 }
 
 /**
@@ -31,23 +41,13 @@ export function readTransitionConfig(projectId: string): TransitionConfig {
     if (!raw) return defaults;
     // Compat: pre-M2 stored a plain transition string (e.g. "crossfade")
     if (!raw.startsWith("{")) {
-      const val = raw as TransitionValue;
-      if ((VALID_TRANSITIONS as readonly string[]).includes(val)) {
-        return { ...defaults, between: val };
-      }
-      return defaults;
+      return { ...defaults, between: toTransition(raw) };
     }
     const parsed = JSON.parse(raw) as Partial<TransitionConfig>;
     return {
-      between: (VALID_TRANSITIONS as readonly string[]).includes(parsed.between ?? "")
-        ? (parsed.between as TransitionValue)
-        : "none",
-      opening: (VALID_TRANSITIONS as readonly string[]).includes(parsed.opening ?? "")
-        ? (parsed.opening as TransitionValue)
-        : "none",
-      closing: (VALID_TRANSITIONS as readonly string[]).includes(parsed.closing ?? "")
-        ? (parsed.closing as TransitionValue)
-        : "none",
+      between: toTransition(parsed.between),
+      opening: toTransition(parsed.opening),
+      closing: toTransition(parsed.closing),
       shuffleBetween: parsed.shuffleBetween === true,
     };
   } catch {

@@ -853,6 +853,13 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 
 ---
 
+## Removing a saved option (transition, mood, any stored enum) -- two silent traps
+
+**Problem:** Removing Barn door (#286) had two failures that nothing would report. The reader validates against an allow-list, so a saved value that leaves the list silently becomes "none" (hard cuts) while the pipeline would have rendered a crossfade. And the render-cache signature holds the Shuffle flag but not the Shuffle pool, so a cached film could still serve the removed effect.
+**Solution:** Map the retired value to its replacement BEFORE the allow-list check (`RETIRED_TRANSITIONS` in `buildJobConfig.ts`); bump `_CACHE_VER` for any pool or mapping change. `pipeline/_test_transition_list.py` guards the app and pipeline lists.
+
+---
+
 ## Python / tooling
 
 - **`FFMPEG_BIN`/`FFPROBE_BIN` env vars** — hardcoding `/usr/local/bin/ffmpeg` blocks local testing without Docker. Read from env vars with Lambda-path as default; also makes CI flexible.

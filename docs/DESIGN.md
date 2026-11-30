@@ -405,12 +405,12 @@ Both use **abstract high-contrast A/B panels, never the user's real thumbnails**
 
 **Keyframe timing model** (`src/globals.css`, redesigned #192):
 
-- `rc-trans-{type}-a` / `rc-trans-{type}-b` — type is `none`, `cf`, `dip`, `wipe`, `wipd` (wipe-down), `zoom`, `dis` (dissolve), `barn` (barn door), `band` (band wipe)
-- One shared skeleton for all 8 animated pairs, **`var(--rc-trans-dur)` (`2.4s`) `infinite`**:
+- `rc-trans-{type}-a` / `rc-trans-{type}-b` — type is `none`, `cf`, `dip`, `wipe`, `wipd` (wipe-down), `zoom`, `band` (band wipe)
+- One shared skeleton for all 6 animated pairs, **`var(--rc-trans-dur)` (`2.4s`) `infinite`**:
   - `0%..15%` hold clip A · `15%..60%` transition A→B · `60%..90%` hold clip B fully arrived · `90%..100%` instant B→A hard reset
-  - Per-effect easing is set **inside each `@keyframes`** on the `15%` stop (governs the `15→60` segment): fades → `ease-in-out`; wipe / wipe-down / zoom / barn → `ease-out`; band → `steps(3, end)`. `none` uses `steps(1, end)` throughout.
+  - Per-effect easing is set **inside each `@keyframes`** on the `15%` stop (governs the `15→60` segment): fades → `ease-in-out`; wipe / wipe-down / zoom → `ease-out`; band → `steps(3, end)`. `none` uses `steps(1, end)` throughout.
   - The `90%` stop carries `animation-timing-function: steps(1, end)` → the `90→100` reset is a hard cut, **not** a visible reverse of the transition. Every keyframe's `100%` value is byte-identical to its `0%` value so the infinite loop seam never flashes.
-- **Direction matches the real FFmpeg xfade** in `pipeline/transitions.py` `_TRANSITION_MAP`: `wipe`→`wipeleft` (boundary sweeps right→left, B revealed from the right edge), `wipe_down`→`wipedown` (top→bottom), `barn_door`→`squeezev` (scaleY squeeze/expand), `band_wipe`→`hrslice` (stepped left→right).
+- **Direction matches the real FFmpeg xfade** in `pipeline/transitions.py` `_TRANSITION_MAP`: `wipe`→`wipeleft` (boundary sweeps right→left, B revealed from the right edge), `wipe_down`→`wipedown` (top→bottom), `band_wipe`→`hrslice` (stepped left→right).
 - Panel colours: A = `#1f4a63` (teal-blue), B = `#63304a` (plum), container bg = `#000000`.
 - Zoom scale delta: `1` ↔ `1.6` (bumped from `1.35` in #192 so the punch-in reads at ~40px).
 

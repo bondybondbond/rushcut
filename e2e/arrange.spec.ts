@@ -10,7 +10,7 @@
 import path from "path";
 import fs from "fs";
 import { trackTestProject } from "./helpers/testProjects";
-import { readRenderPref } from "./helpers/renderPrefs";
+import { readRenderPref, seedRenderPrefs } from "./helpers/renderPrefs";
 
 const SCREENSHOTS = path.resolve(__dirname, "screenshots");
 
@@ -296,7 +296,7 @@ describe("Arrange screen", () => {
 
   // ── Transitions tab ───────────────────────────────────────────────────────
 
-  it("clicking Transitions tab shows all 9 between-clips cards (8 types + Shuffle)", async () => {
+  it("clicking Transitions tab shows all 8 between-clips cards (7 types + Shuffle)", async () => {
     if (!projectId) return;
     const transitionsTab = await $('[data-testid="arrange-tab-transitions"]');
     await transitionsTab.waitForExist({ timeout: 5_000 });
@@ -305,12 +305,15 @@ describe("Arrange screen", () => {
 
     for (const val of [
       "none", "crossfade", "dip_to_black", "wipe", "wipe_down",
-      "zoom", "barn_door", "band_wipe", "shuffle",
+      "zoom", "band_wipe", "shuffle",
     ]) {
       const chip = await $(`[data-testid="chip-transition-${val}"]`);
       await chip.waitForExist({ timeout: 5_000 });
       expect(await chip.isDisplayed()).toBe(true);
     }
+    // #286: Barn door was removed, and nothing else was added to the list.
+    expect(await browser.execute(() =>
+      document.querySelectorAll('[data-testid^="chip-transition-"]').length)).toBe(8);
   });
 
   it("'None' between-clips card is active by default (blue border)", async () => {
@@ -471,5 +474,34 @@ describe("Arrange screen", () => {
     // Leave state as the surrounding suite expects it.
     await (await $('[data-testid="chip-transition-crossfade"]')).click();
     await browser.pause(200);
+  });
+
+  // ── #286: a saved, removed transition ─────────────────────────────────────
+  it("#286 a project saved with Barn door opens with Crossfade selected", async () => {
+    if (!projectId) return;
+    await seedRenderPrefs(projectId, {
+      transition: { between: "barn_door", opening: "none", closing: "none", shuffleBetween: false },
+    });
+
+    // Remount Arrange (it reads the saved choice on mount): leave the route, then return.
+    for (const screen of ["trimmer", "arrange"]) {
+      await browser.execute((path: string) => {
+        (window as any).history.pushState({}, "", path);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }, `/${screen}/${projectId}`);
+      await browser.pause(1000);
+    }
+    const transitionsTab = await $('[data-testid="arrange-tab-transitions"]');
+    await transitionsTab.waitForExist({ timeout: 5_000 });
+    await transitionsTab.click();
+    await browser.pause(300);
+
+    const crossfadeChip = await $('[data-testid="chip-transition-crossfade"]');
+    expect(await crossfadeChip.getAttribute("class")).toContain("99B3FF");
+    const effects = await $('[data-testid="chosen-effects"]');
+    expect((await effects.getText()).toLowerCase()).toContain("crossfade");
+    expect((await effects.getText()).toLowerCase()).not.toContain("barn");
+    ensureScreenshotsDir();
+    await browser.saveScreenshot(path.join(SCREENSHOTS, "arrange-D-retired-barn-door.png"));
   });
 });
