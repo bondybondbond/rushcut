@@ -12,6 +12,7 @@ Exit 0 = pass, 1 = fail.
 import json
 import math
 import random
+import re
 import sys
 from pathlib import Path
 
@@ -19,10 +20,11 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from pipeline.transitions import (  # noqa: E402
-    KEEP_OWN_S, XFADE_DUR, card_duration_s, plan_video_batches, resolve_cuts,
+    KEEP_OWN_S, XFADE_DUR, card_duration_s, plan_video_batches, resolve_cuts, xfade_offset,
 )
 
 NTSC = 30000 / 1001
+FULL = math.floor(XFADE_DUR * NTSC + 0.5) / NTSC  # #295: a full cut in whole frames (45 = 1.5015 s)
 BATCH = 4
 failures: "list[str]" = []
 
@@ -44,7 +46,7 @@ for c in cases:
     fps = fps_of(c["fps"])
 
     def secs(v, fps=fps):
-        return XFADE_DUR if v == "full" else v / fps
+        return math.floor(XFADE_DUR * fps + 0.5) / fps if v == "full" else v / fps
 
     p = resolve_cuts(c["elements"], c["between"], c["open"], c["close"], fps)
     e = c["expect"]
@@ -54,10 +56,36 @@ for c in cases:
           f"got={[round(g, 4) for g in got]} want={[round(w, 4) for w in want]}")
 print(f"fixtures: {len(cases)} cases")
 
+# #295: every cut is whole frames, and every xfade offset is written by the one adapter
+for fps_raw in ("30000/1001", "25", "60000/1001", "24000/1001", "50", "60"):
+    fps = fps_of(fps_raw)
+    q = resolve_cuts([6, 2.302, 6, 4.5, 1.0, 6], True, True, True, fps)
+    check(f"cuts are whole frames at {fps_raw}",
+          all(abs(v * fps - round(v * fps)) < 1e-9 for v in (q.open_s, *q.between_s, q.close_s)))
+    for frame in (0, 1, 195, 240 * 45, 100000):
+        written = float(xfade_offset(frame / fps, fps_raw)) * fps
+        want = max(frame - 0.5, 0.0)
+        check(f"offset of frame {frame} at {fps_raw} is half a frame early", abs(written - want) < 1e-3, str(written))
+source = (ROOT / "pipeline" / "transitions.py").read_text(encoding="utf-8")
+code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("#"))
+written_sites = re.findall(r"offset=\{[^}]*\}|offset=[0-9]", code)
+check("every xfade offset is written through xfade_offset()",
+      len(written_sites) >= 5 and all("xfade_offset(" in w for w in written_sites), str(written_sites))
+others = [p.name for p in (ROOT / "pipeline").glob("*.py")
+          if p.name != "transitions.py" and not p.name.startswith("_") and "xfade=transition=" in p.read_text(encoding="utf-8")]
+check("no other module builds an xfade", not others, str(others))
+
+# literal frame counts, so a wrong rounding rule shared by both languages cannot pass
+for fps_raw, frames in (("24000/1001", 36), ("25", 38), ("30000/1001", 45), ("30", 45),
+                        ("50", 75), ("60000/1001", 90), ("60", 90)):
+    fps = fps_of(fps_raw)
+    got = resolve_cuts([6, 6], True, False, False, fps).between_s[0] * fps
+    check(f"full cut is {frames} frames at {fps_raw}", abs(got - frames) < 1e-9)
+
 # card length derives from its own two cuts
 p = resolve_cuts([None, 2.302, 6, None], True, False, False, NTSC)
 check("card before a short clip", abs(card_duration_s(p, 0, True) - (1.5 + 17 / NTSC)) < 1e-9)
-check("card after a long clip", abs(card_duration_s(p, 3, True) - 3.0) < 1e-9)
+check("card after a long clip", abs(card_duration_s(p, 3, True) - (1.5 + FULL)) < 1e-9)
 check("no between transition: card is 3 s", card_duration_s(None, 0, False) == 3.0)
 
 
@@ -96,7 +124,7 @@ while plans < 2000:
             sides = [cp.open_s if i == 0 else cp.between_s[i - 1], cp.close_s if i == n - 1 else cp.between_s[i]]
             for j, other in ((0, i - 1), (1, i + 1)):
                 if 0 <= other < n and d[other] >= 4.5:
-                    check("cut between two long elements is 1.5 s", sides[j] == XFADE_DUR)
+                    check("cut between two long elements is the full cut", sides[j] == FULL)
     plans += 1
     positions.add(target)
     try:
@@ -109,12 +137,14 @@ while plans < 2000:
     check("every segment has frames", all(f > 0 for f in frames), str(frames))
     check("segments telescope to the film", sum(frames) == round(total * NTSC))
     for b in batches[1:]:
+        check("batch cut is on a whole frame (#295)",
+              abs(b["seg_start_global"] * NTSC - round(b["seg_start_global"] * NTSC)) < 1e-6)
         k = b["clip_indices"][0]
         start_k = sum(d[:k]) - sum(cp.between_s[:k])
         solo = d[k] - cp.between_s[k - 1] - (cp.between_s[k] if k < n - 1 else 0.0)
         min_margin = min(min_margin, solo)
         check("batch cut is inside the shared element's own time",
-              start_k + cp.between_s[k - 1] < b["seg_start_global"] < start_k + cp.between_s[k - 1] + solo)
+              start_k + cp.between_s[k - 1] - 1e-9 <= b["seg_start_global"] < start_k + cp.between_s[k - 1] + solo)
 
 print(f"planner: {plans} plans, boundary positions covered {sorted(positions)}, rejected {len(rejected)}, "
       f"smallest own time at a batch cut {min_margin * NTSC:.1f} frame(s)")

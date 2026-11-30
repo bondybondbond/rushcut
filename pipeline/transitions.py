@@ -112,13 +112,17 @@ def resolve_cuts(
 
     Rule: an element keeps min(KEEP_OWN_S, half itself) of its own; the rest is split equally
     over the sides that fade (a neighbour, or the film's opening/closing fade). A cut takes the
-    smaller of what its two elements allow, at most XFADE_DUR. Shortened cuts are planned in
-    whole output frames; under FADE_FLOOR_FRAMES they become 0 (hard cut).
+    smaller of what its two elements allow, at most XFADE_DUR. Every cut is whole output frames
+    (#295; the full one is XFADE_DUR rounded to frames); under FADE_FLOOR_FRAMES it is 0.
     """
     n = len(lengths)
     if n == 0:
         return CutPlan(0.0, [], 0.0)
-    full_frames = XFADE_DUR * fps
+    # #295: a fade is a whole number of output frames (45 at 29.97 fps = 1.5015 s), so every cut
+    # sits on the frame grid for picture AND sound. floor(x + 0.5), not round(): the TypeScript
+    # mirror must round a tie (37.5 frames at 25 fps) the same way.
+    full_frames = math.floor(XFADE_DUR * fps + 0.5)
+    full_s = full_frames / fps
     keep_frames = math.ceil(KEEP_OWN_S * fps - 1e-9)
 
     def side_limit(i: int) -> "int | None":
@@ -137,7 +141,7 @@ def resolve_cuts(
     def cut(*elements: int) -> float:
         limits = [v for v in (side_limit(i) for i in elements) if v is not None]
         if not limits or min(limits) >= full_frames:
-            return XFADE_DUR
+            return full_s
         frames = min(limits)
         return frames / fps if frames >= FADE_FLOOR_FRAMES else 0.0
 
@@ -160,7 +164,7 @@ def card_duration_s(cuts: "CutPlan | None", element_index: int, between_on: bool
 
 
 def plan_video_batches(
-    durations: list[float], cuts: list[float], batch_size: int = 4
+    durations: list[float], cuts: list[float], batch_size: int = 4, fps: float = 30000 / 1001
 ) -> "tuple[list[dict], float]":
     """Plan overlap-by-one video batches for a memory-bounded segmented xfade render.
 
@@ -194,6 +198,18 @@ def plan_video_batches(
         hi = offset[k + 1] if k < n - 1 else total
         return lo, hi
 
+    def batch_cut(k: int) -> float:
+        """A whole frame in the middle of shared element k's own time (#295: a batch cut between
+        two frames moved every later cut of the next batch by a frame)."""
+        lo, hi = solo(k)
+        lo_f, hi_f = math.floor(lo * fps + 0.5), math.floor(hi * fps + 0.5)
+        if lo_f >= hi_f:
+            raise ValueError(
+                f"boundary clip {k} has no solo region ({lo:.3f} >= {hi:.3f}) "
+                f"-- cannot place batch cut; fall back to monolithic"
+            )
+        return ((lo_f + hi_f) // 2) / fps
+
     step = batch_size - 1  # overlap-by-one
     batches_idx: list[tuple[int, int]] = []
     for s in range(0, n, step):
@@ -212,12 +228,7 @@ def plan_video_batches(
             seg_start_global = 0.0
         else:
             lo, hi = solo(s)
-            if not (lo < hi):
-                raise ValueError(
-                    f"boundary clip {s} has no solo region ({lo:.3f} >= {hi:.3f}) "
-                    f"-- cannot place batch cut; fall back to monolithic"
-                )
-            seg_start_global = (lo + hi) / 2.0
+            seg_start_global = batch_cut(s)
             log.info(
                 "[U1g] boundary cut @ clip %d solo=[%.3f,%.3f] -> cut=%.4fs (global)",
                 s, lo, hi, seg_start_global,
@@ -227,13 +238,7 @@ def plan_video_batches(
         if is_last:
             seg_end_global = total
         else:
-            lo, hi = solo(e)
-            if not (lo < hi):
-                raise ValueError(
-                    f"boundary clip {e} has no solo region ({lo:.3f} >= {hi:.3f}) "
-                    f"-- cannot place batch cut; fall back to monolithic"
-                )
-            seg_end_global = (lo + hi) / 2.0
+            seg_end_global = batch_cut(e)
 
         # Map global cut times to batch-LOCAL times.
         local_durs = durations[s : e + 1]
@@ -281,18 +286,33 @@ def _force_yuv420p_tail(fc: str, v_out: str) -> str:
     return f"{rewritten}; [vpix]format=yuv420p{v_out}"
 
 
+def xfade_offset(offset_s: float, fps_raw: str) -> str:
+    """#295: the ONE place an xfade offset is written. `offset_s` is a frame boundary of the film.
+
+    FFmpeg compatibility correction, not a creative value: vf_xfade starts a transition at the
+    first frame with pts >= offset, and an offset written exactly on a frame's pts tips to the
+    next frame on rounding. Writing it half a frame early always selects the intended frame,
+    which is where acrossfade starts the sound. Guarded by pipeline/_test_cuts.py and the clap
+    test (_test_av_sync.py)."""
+    num, _, den = fps_raw.partition("/")
+    fps = float(num) / float(den or 1)
+    frame = math.floor(offset_s * fps + 0.5)
+    return f"{max(frame - 0.5, 0.0) / fps:.6f}"
+
+
 def _video_join(prev: str, nxt: str, out: str, name: str, dur: float, offset: float,
                 fps_raw: str, tbn: str) -> str:
     """One cut: xfade of `dur` seconds, or a real hard cut when dur is 0 (#284). concat does
     not keep a frame rate or timebase, which a following xfade requires -- pin both."""
     if dur > 0:
-        return f"{prev}{nxt}xfade=transition={name}:duration={dur:.4f}:offset={offset:.4f}{out}"
+        return (f"{prev}{nxt}xfade=transition={name}:duration={dur:.6f}:"
+                f"offset={xfade_offset(offset, fps_raw)}{out}")
     return f"{prev}{nxt}concat=n=2:v=1:a=0,fps={fps_raw},settb={tbn}{out}"
 
 
 def _audio_join(prev: str, nxt: str, out: str, dur: float) -> str:
     if dur > 0:
-        return f"{prev}{nxt}acrossfade=d={dur:.4f}{out}"
+        return f"{prev}{nxt}acrossfade=d={dur:.6f}{out}"
     return f"{prev}{nxt}concat=n=2:v=0:a=1{out}"
 
 
@@ -423,9 +443,7 @@ def build_audio_only_fc(
     if not any(audio_flags):
         return "", ""
     pre_vol = _build_pre_volume(clip_volumes, durations, n)
-    pre_pad = "; ".join(
-        f"[pv{i}]apad=whole_dur={durations[i]:.4f}[pa{i}]" for i in range(n)
-    )
+    pre_pad = _build_pre_pad(durations, n)
     if n == 1:
         body = f"{pre_vol}; {pre_pad}; [pa0]anull[aout]"
     else:
@@ -441,6 +459,15 @@ def build_audio_only_fc(
         body += f"; [aout]{loudnorm_str}[aloud]"
         a_out = "[aloud]"
     return body, a_out
+
+
+def _build_pre_pad(durations: list[float], n: int) -> str:
+    """Each element's sound is held to EXACTLY its picture length: [pv{i}] -> [pa{i}]. Padding
+    alone is not enough (#295): a file read whole can carry a few ms more sound than picture,
+    which pushed every later element's sound off its picture."""
+    return "; ".join(
+        f"[pv{i}]apad=whole_dur={durations[i]:.6f},atrim=0:{durations[i]:.6f}[pa{i}]" for i in range(n)
+    )
 
 
 def _build_pre_volume(
@@ -462,7 +489,7 @@ def _build_pre_volume(
     for i in range(n):
         vol = clip_volumes[i] if clip_volumes else 1.0
         if vol <= 0.0:
-            parts.append(f"aevalsrc=0:c=stereo:d={durations[i]:.4f}:s=48000[pv{i}]")
+            parts.append(f"aevalsrc=0:c=stereo:d={durations[i]:.6f}:s=48000[pv{i}]")
         else:
             parts.append(f"[{i}:a]volume={vol:.4f}[pv{i}]")
     return "; ".join(parts)
@@ -510,7 +537,7 @@ def build_open_close_post_fc(
     # monolithic graph where every input shares the in-graph canvas filter.
     def black(d: float) -> str:
         return (
-            f"color=c=black:s={scale_w}x{scale_h}:d={d:.4f}:r={target_fps_raw},"
+            f"color=c=black:s={scale_w}x{scale_h}:d={d:.6f}:r={target_fps_raw},"
             f"format=yuv420p,setsar=1,settb={clip_tbn_str}"
         )
     parts: list[str] = []
@@ -526,15 +553,16 @@ def build_open_close_post_fc(
         parts.append(f"{black(open_black)}[sv_bopen]")
         parts.append(
             f"[sv_bopen]{v_inner}"
-            f"xfade=transition={open_name}:duration={open_dur:.4f}:offset=0"
+            f"xfade=transition={open_name}:duration={open_dur:.6f}:"
+            f"offset={xfade_offset(0.0, target_fps_raw)}"
             f"{v_after_open}"
         )
         # #291: offset=0 adds no frames; the black source's +0.1 s is unused padding.
         total_after_open = inner_duration
         if has_audio:
             # #291: silence exactly the fade length, or the inner audio starts late.
-            parts.append(f"aevalsrc=0:c=stereo:d={open_dur:.4f}:s=48000[abo]")
-            parts.append(f"[abo]{a_inner}acrossfade=d={open_dur:.4f}{a_after_open}")
+            parts.append(f"aevalsrc=0:c=stereo:d={open_dur:.6f}:s=48000[abo]")
+            parts.append(f"[abo]{a_inner}acrossfade=d={open_dur:.6f}{a_after_open}")
     else:
         v_after_open = v_inner
         a_after_open = a_inner
@@ -546,12 +574,13 @@ def build_open_close_post_fc(
         parts.append(f"{black(close_black)}[sv_bclose]")
         parts.append(
             f"{v_after_open}[sv_bclose]"
-            f"xfade=transition={close_name}:duration={close_dur:.4f}:offset={closing_offset:.4f}"
+            f"xfade=transition={close_name}:duration={close_dur:.6f}:"
+            f"offset={xfade_offset(closing_offset, target_fps_raw)}"
             f"[vout]"
         )
         if has_audio:
-            parts.append(f"aevalsrc=0:c=stereo:d={close_black:.4f}:s=48000[abc]")
-            parts.append(f"{a_after_open}[abc]acrossfade=d={close_dur:.4f}[aout]")
+            parts.append(f"aevalsrc=0:c=stereo:d={close_black:.6f}:s=48000[abc]")
+            parts.append(f"{a_after_open}[abc]acrossfade=d={close_dur:.6f}[aout]")
 
     a_out = "[aout]" if has_audio else ""
     return _force_yuv420p_tail("; ".join(parts), "[vout]"), "[vout]", a_out
@@ -588,14 +617,14 @@ def build_open_close_audio_fc(
         # #291: silence EXACTLY the fade length -- acrossfade starts [0:a] at len(silence) - d,
         # so the old +0.1 s delayed the whole film's sound 100 ms behind the picture. The closing
         # silence keeps its +0.1 s: it matches the closing picture's 0.1 s black tail.
-        parts.append(f"aevalsrc=0:c=stereo:d={open_dur:.4f}:s=48000[abo]")
-        parts.append(f"[abo]{a_inner}acrossfade=d={open_dur:.4f}{a_after_open}")
+        parts.append(f"aevalsrc=0:c=stereo:d={open_dur:.6f}:s=48000[abo]")
+        parts.append(f"[abo]{a_inner}acrossfade=d={open_dur:.6f}{a_after_open}")
     else:
         a_after_open = a_inner
 
     if has_close:
-        parts.append(f"aevalsrc=0:c=stereo:d={close_dur + 0.1:.4f}:s=48000[abc]")
-        parts.append(f"{a_after_open}[abc]acrossfade=d={close_dur:.4f}[aout]")
+        parts.append(f"aevalsrc=0:c=stereo:d={close_dur + 0.1:.6f}:s=48000[abc]")
+        parts.append(f"{a_after_open}[abc]acrossfade=d={close_dur:.6f}[aout]")
 
     return "; ".join(parts), "[aout]"
 
@@ -719,7 +748,7 @@ def build_filter_complex(
         # apad=whole_dur: pad each clip's audio to its exact video duration.
         # CFR normalise produces video ~40-120ms longer than audio per clip;
         # without padding the audio concat drifts ahead of the video at every cut.
-        pre_pad = "; ".join(f"[pv{i}]apad=whole_dur={durations[i]:.4f}[pa{i}]" for i in range(n))
+        pre_pad = _build_pre_pad(durations, n)
         padded_a = "".join(f"[pa{i}]" for i in range(n))
         a_out = "[aout]"
         audio_filter = f"{pre_vol}; {pre_pad}; {padded_a}concat=n={n}:v=0:a=1{a_out}"
@@ -786,9 +815,7 @@ def build_filter_complex(
     a_inner = "[ainner]" if use_inner else "[aout]"
     if any_audio:
         pre_vol = _build_pre_volume(clip_volumes, durations, n)
-        pre_pad = "; ".join(
-            f"[pv{i}]apad=whole_dur={durations[i]:.4f}[pa{i}]" for i in range(n)
-        )
+        pre_pad = _build_pre_pad(durations, n)
         if n == 1:
             all_parts.append(f"{pre_vol}; {pre_pad}")
             # Single clip: [pa0] → [ainner] via anull (passthrough rename)
@@ -812,11 +839,12 @@ def build_filter_complex(
         # +0.1s buffer: xfade offset must be < input duration.
         open_black = cuts.open_s + 0.1
         all_parts.append(
-            f"color=c=black:s={scale_w}x{scale_h}:d={open_black:.4f}:r={target_fps_raw},settb={clip_tbn_str}[sv_bopen]"
+            f"color=c=black:s={scale_w}x{scale_h}:d={open_black:.6f}:r={target_fps_raw},settb={clip_tbn_str}[sv_bopen]"
         )
         all_parts.append(
             f"[sv_bopen]{v_inner}"
-            f"xfade=transition={open_name}:duration={cuts.open_s:.4f}:offset=0"
+            f"xfade=transition={open_name}:duration={cuts.open_s:.6f}:"
+            f"offset={xfade_offset(0.0, target_fps_raw)}"
             f"{v_after_open}"
         )
         # #291: an offset=0 xfade adds no frames (output = offset + second input), so the
@@ -827,10 +855,10 @@ def build_filter_complex(
             # len(first) - d, so any extra silence delays the whole film's sound by that much.
             a_after_open = "[awrap]" if has_close else "[aout]"
             all_parts.append(
-                f"aevalsrc=0:c=stereo:d={cuts.open_s:.4f}:s=48000[abo]"
+                f"aevalsrc=0:c=stereo:d={cuts.open_s:.6f}:s=48000[abo]"
             )
             all_parts.append(
-                f"[abo]{a_inner}acrossfade=d={cuts.open_s:.4f}{a_after_open}"
+                f"[abo]{a_inner}acrossfade=d={cuts.open_s:.6f}{a_after_open}"
             )
     else:
         total_after_open = total_between
@@ -849,19 +877,20 @@ def build_filter_complex(
             cuts.open_s if has_open else 0.0, cuts.close_s, total_after_open, closing_offset,
         )
         all_parts.append(
-            f"color=c=black:s={scale_w}x{scale_h}:d={close_black:.4f}:r={target_fps_raw},settb={clip_tbn_str}[sv_bclose]"
+            f"color=c=black:s={scale_w}x{scale_h}:d={close_black:.6f}:r={target_fps_raw},settb={clip_tbn_str}[sv_bclose]"
         )
         all_parts.append(
             f"{v_after_open}[sv_bclose]"
-            f"xfade=transition={close_name}:duration={cuts.close_s:.4f}:offset={closing_offset:.4f}"
+            f"xfade=transition={close_name}:duration={cuts.close_s:.6f}:"
+            f"offset={xfade_offset(closing_offset, target_fps_raw)}"
             f"{v_out}"
         )
         if any_audio:
             all_parts.append(
-                f"aevalsrc=0:c=stereo:d={close_black:.4f}:s=48000[abc]"
+                f"aevalsrc=0:c=stereo:d={close_black:.6f}:s=48000[abc]"
             )
             all_parts.append(
-                f"{a_after_open}[abc]acrossfade=d={cuts.close_s:.4f}[aout]"
+                f"{a_after_open}[abc]acrossfade=d={cuts.close_s:.6f}[aout]"
             )
 
     if not any_audio:

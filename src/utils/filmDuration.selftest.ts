@@ -31,6 +31,9 @@ function clip(id: string, inMs: number, outMs: number): Clip {
   return { id, in_ms: inMs, out_ms: outMs, duration_ms: outMs } as unknown as Clip;
 }
 
+/** #295: a full cut at the preview's 29.97 fps: 45 whole frames. */
+const FULL = (45 * 1000 * 1001) / 30000;
+
 const A = clip("a", 0, 10_000);
 const B = clip("b", 0, 8_000);
 const C = clip("c", 0, 12_000);
@@ -56,7 +59,8 @@ check("shared table is not empty", table.cases.length >= 19, String(table.cases.
 for (const c of table.cases) {
   const [num, den] = c.fps.split("/");
   const fps = Number(num) / Number(den ?? 1);
-  const ms = (v: number | "full") => (v === "full" ? XFADE_DUR_MS : (v * 1000) / fps);
+  const full = (Math.floor((XFADE_DUR_MS / 1000) * fps + 0.5) * 1000) / fps; // #295
+  const ms = (v: number | "full") => (v === "full" ? full : (v * 1000) / fps);
   const p = resolveCuts(c.elements, c.between, c.open, c.close, fps);
   const got = [p.openMs, ...p.betweenMs, p.closeMs];
   const want = [ms(c.expect.open), ...c.expect.between.map(ms), ms(c.expect.close)];
@@ -71,16 +75,24 @@ check("first card (one cut) is 3000ms", cardDurMs(0, XFADE_DUR_MS, true) === 300
 check("card keeps the same visible time between unequal cuts",
   cardDurMs(400, XFADE_DUR_MS, true) - 400 - XFADE_DUR_MS === CARD_VISIBLE_MS);
 
+// literal frame counts, so a wrong rounding rule shared by both languages cannot pass (#295)
+for (const [fps, frames] of [[24000 / 1001, 36], [25, 38], [30000 / 1001, 45], [30, 45], [50, 75],
+  [60000 / 1001, 90], [60, 90]]) {
+  const got = (resolveCuts([6, 6], true, false, false, fps).betweenMs[0] * fps) / 1000;
+  check(`full cut is ${frames} frames at ${fps.toFixed(3)} fps`, near(got, frames), String(got));
+}
+
 // --- long clips: same timing as before #284 ---------------------------------
 {
   const x = tc({ between: "crossfade" });
-  check("all >= 4.5s: every cut 1500", layoutFilm(film, x, []).elements.slice(0, -1).every((e) => e.fadeOutMs === 1500));
-  check("all >= 4.5s: runtime = naive - 3 x 1500", effectiveFilmMs(film, x, []) === 36_000 - 4_500);
-  check("all >= 4.5s with opening card + open/close: 36000 + 4500 - 4 x 1500 + 100 (closing tail only, #291)",
-    effectiveFilmMs(film, tc({ between: "crossfade", opening: "crossfade", closing: "crossfade" }), [card("k", "a")])
-      === 36_000 + 4_500 - 6_000 + 100);
+  check("all >= 4.5s: every cut is the full 45 frames", layoutFilm(film, x, []).elements.slice(0, -1).every((e) => near(e.fadeOutMs, FULL)));
+  check("all >= 4.5s: runtime = naive - 3 x full", near(effectiveFilmMs(film, x, []), 36_000 - 3 * FULL));
+  // opening card = 1500 + its two cuts; 4 cuts between 5 elements come off the ruler
+  check("all >= 4.5s with opening card + open/close: 36000 + (1500 + 2 full) - 4 full + 100 (closing tail only, #291)",
+    near(effectiveFilmMs(film, tc({ between: "crossfade", opening: "crossfade", closing: "crossfade" }), [card("k", "a")]),
+      36_000 + (1500 + 2 * FULL) - 4 * FULL + 100));
   check("opening fade alone adds no film time (#291)",
-    effectiveFilmMs(film, tc({ between: "crossfade", opening: "crossfade" }), []) === 36_000 - 4_500);
+    near(effectiveFilmMs(film, tc({ between: "crossfade", opening: "crossfade" }), []), 36_000 - 3 * FULL));
 }
 
 // --- one short clip changes only its own two cuts ---------------------------
@@ -90,10 +102,10 @@ check("card keeps the same visible time between unequal cuts",
   const short = (17 * 1000 * 1001) / 30000;
   const outs = l.elements.map((e) => e.fadeOutMs);
   check("short clip: only the cuts beside it shorten",
-    near(outs[0], short) && near(outs[1], short) && outs[2] === 1500 && outs[3] === 0, String(outs));
+    near(outs[0], short) && near(outs[1], short) && near(outs[2], FULL) && outs[3] === 0, String(outs));
   check("short clip keeps >= half of itself", l.elements[1].nativeMs - 2 * short >= 2_302 / 2);
   check("runtime subtracts each cut's own length",
-    near(effectiveFilmMs([A, S, C, D], tc({ between: "crossfade" }), []), 30_302 - 2 * short - 1500));
+    near(effectiveFilmMs([A, S, C, D], tc({ between: "crossfade" }), []), 30_302 - 2 * short - FULL));
   const tiny = layoutFilm([A, clip("t", 0, 400), C], tc({ between: "crossfade" }), []);
   check("a 0.4s clip gets hard cuts", tiny.elements[0].fadeOutMs === 0 && tiny.elements[1].fadeOutMs === 0);
   const opened = layoutFilm([clip("f", 0, 300), C], tc({ opening: "dip_to_black" }), []);

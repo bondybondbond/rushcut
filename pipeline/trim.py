@@ -69,6 +69,15 @@ def _keyframe_before(path: Path, t: float) -> float:
     raise RuntimeError(f"[trim-window] no keyframe at or before {t:.4f}s in {path.name}")
 
 
+def video_duration(path: Path) -> float:
+    """Length of the VIDEO stream (falls back to the file's length if the stream states none)."""
+    data = ffprobe_json(["-select_streams", "v:0", "-show_entries", "stream=duration", str(path)])
+    stream = (data.get("streams") or [{}])[0]
+    if stream.get("duration") in (None, "N/A"):
+        return get_duration(path)
+    return float(stream["duration"])
+
+
 def _video_end(path: Path) -> float:
     """Time the VIDEO stream ends (audio may run longer, which get_duration() would include)."""
     data = ffprobe_json(["-select_streams", "v:0", "-show_entries", "stream=start_time,duration", str(path)])

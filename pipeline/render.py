@@ -25,6 +25,7 @@ Entry points:
 """
 
 import logging
+import math
 import os
 import re
 import shutil
@@ -60,7 +61,7 @@ from .transitions import (
     resolve_cuts,
     card_duration_s,
 )
-from .trim import Window, trim_window, window_input_args  # partial-GOP trim_smart() (#104) explored and removed --
+from .trim import Window, trim_window, video_duration, window_input_args  # partial-GOP trim_smart() (#104) explored and removed --
                           # 19-31% real-render regression under contention, see #104
 from .utils import FFMPEG, ffmpeg_run, ffmpeg_run_progress, ffprobe_json, get_duration, get_frame_size, has_audio, log_av_sync
 from .zoom import build_zoom_vf
@@ -116,10 +117,16 @@ def unzip_clip_items(items: "list[ClipItem]") -> "tuple[list, list[float], list 
     return paths, volumes, zoom_vfs
 
 
-def item_duration(item: "ClipItem") -> float:
+def item_duration(item: "ClipItem", fps: "float | None" = None) -> float:
     """Length of one render item. The ONLY duration source for items: a window file must
-    never be probed (#232)."""
-    return item.window.dur_s if item.window is not None else get_duration(item.path)
+    never be probed (#232).
+
+    A file read whole (a clip kept whole, a card) is measured by its PICTURE in whole film
+    frames (#295): its container length can include a few ms more sound, which moved every
+    later cut's sound off its picture. `fps` (the film rate) is required for those."""
+    if item.window is not None:
+        return item.window.dur_s
+    return math.floor(video_duration(item.path) * fps + 0.5) / fps
 
 
 def item_input_args(items: "list[ClipItem]", to_path=str) -> list:
@@ -1062,7 +1069,8 @@ def run_pipeline(
             order.append(("clip", i, None))
     card_len = None if _between_on else card_duration_s(None, 0, False)
     cut_plan = resolve_cuts(
-        [item_duration(items[ref]) if kind == "clip" else card_len for kind, ref, _ in order],
+        [item_duration(items[ref], _fps_float(target_fps_raw)) if kind == "clip" else card_len
+         for kind, ref, _ in order],
         _between_on,
         config.get("opening_transition", "none") != "none",
         config.get("closing_transition", "none") != "none",
@@ -1117,7 +1125,7 @@ def run_pipeline(
     # #86: output on NTFS render_work so Windows ffmpeg.exe (AMF) can write it (single-
     # clip, monolithic, and the U1g open/close post-pass all target this path).
     output = render_work / "render.mp4"
-    durations = [item_duration(it) for it in items]
+    durations = [item_duration(it, _fps_float(target_fps_raw)) for it in items]
     audio_flags = [has_audio(p) for p in current_paths]
     t0 = time.time()
 
@@ -1295,7 +1303,8 @@ def run_pipeline(
             len(current_paths), transition, shuffle_between, cache_sig
         )
         # May raise ValueError if a boundary clip has no solo region.
-        plan, total = plan_video_batches(durations, cut_plan.between_s, batch_size=BATCH_SIZE)
+        plan, total = plan_video_batches(durations, cut_plan.between_s, batch_size=BATCH_SIZE,
+                                         fps=_fps_float(target_fps_raw))
         progress["total"] = len(plan)
         progress_est_duration_s[0] = total
         log.info(
@@ -1333,11 +1342,13 @@ def run_pipeline(
             # "-c copy" trim snaps to GOP keyframes and drifts whole seconds
             # (caught in U1g smoke test). setpts=0 resets each segment to PTS 0
             # so the final concat -c copy joins cleanly.
+            # #295: cut by FRAME NUMBER -- a time-based cut on a frame's own pts can tip by one.
             start = b["seg_start_local"]
-            if start > 0.01:
+            start_frame = round(start * fps_f)
+            if start_frame > 0:
                 vfc = (
                     vfc.replace(v_out_b, "[vpre]")
-                    + f"; [vpre]trim=start={start:.4f},setpts=PTS-STARTPTS{v_out_b}"
+                    + f"; [vpre]trim=start_frame={start_frame},setpts=PTS-STARTPTS{v_out_b}"
                 )
 
             # Exact end via integer frame count from the GLOBAL grid (telescopes).

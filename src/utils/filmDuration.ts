@@ -7,7 +7,8 @@ import { orderedCardRuns, type PlacedCard, type TransitionConfig } from "@/utils
 // CARD_PLAIN_S / resolve_cuts() / card_duration_s(). Both sides are held to
 // pipeline/fixtures/cut_cases.json.
 
-/** The longest any single cut can be, in ms. */
+/** The longest any single cut can be, in ms, BEFORE rounding to whole output frames: a full
+ *  cut is `resolveCuts`' value (1501.5 ms at 29.97 fps, #295), never this number itself. */
 export const XFADE_DUR_MS = 1500;
 /** Every element keeps min(this, half itself) of its own, outside any fade (#284). */
 export const KEEP_OWN_MS = 1500;
@@ -40,8 +41,8 @@ export interface CutPlan {
  * Port of transitions.py resolve_cuts(). `lengthsS` = SECONDS of every element (clips and
  * cards) in film order; null = a card whose length derives from its cuts, so it never limits
  * them. An element keeps min(1.5 s, half itself); the rest is split equally over the sides
- * that fade. A cut takes the smaller of what its two elements allow, at most 1.5 s;
- * shortened cuts are whole frames, and under the floor they become 0.
+ * that fade. A cut takes the smaller of what its two elements allow, at most 1.5 s; every
+ * cut is whole frames (#295), and under the floor it becomes 0.
  */
 export function resolveCuts(
   lengthsS: readonly (number | null)[],
@@ -54,7 +55,10 @@ export function resolveCuts(
   if (n === 0) return { openMs: 0, betweenMs: [], closeMs: 0 };
   const keepS = KEEP_OWN_MS / 1000;
   const fullS = XFADE_DUR_MS / 1000;
-  const fullFrames = fullS * fps;
+  // #295: a fade is a whole number of output frames (45 at 29.97 fps = 1501.5 ms).
+  // floor(x + 0.5) as in the pipeline, so a tie (37.5 frames at 25 fps) rounds the same way.
+  const fullFrames = Math.floor(fullS * fps + 0.5);
+  const fullMs = (fullFrames * 1000) / fps;
   const keepFrames = Math.ceil(keepS * fps - 1e-9);
 
   /** Frames element i allows on each of its fading sides; null = no limit. */
@@ -71,7 +75,7 @@ export function resolveCuts(
 
   const cut = (...elements: number[]): number => {
     const limits = elements.map(sideLimit).filter((v): v is number => v !== null);
-    if (limits.length === 0 || Math.min(...limits) >= fullFrames) return XFADE_DUR_MS;
+    if (limits.length === 0 || Math.min(...limits) >= fullFrames) return fullMs;
     const frames = Math.min(...limits);
     return frames >= FADE_FLOOR_FRAMES ? (frames * 1000) / fps : 0;
   };

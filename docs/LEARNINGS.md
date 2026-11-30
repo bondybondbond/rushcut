@@ -1713,6 +1713,16 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 
 ---
 
+## FFmpeg — xfade starts on the next frame, acrossfade on the exact time: keep every cut on whole frames (#295)
+
+**Problem:** `xfade` begins at the first frame with `pts >= offset`; `acrossfade` begins at the exact time. A 1.5 s fade is 44.955 frames at 29.97 fps, so each cut put the sound up to one frame early, and a batch cut between two frames up to one frame late. A clip kept whole drifted the same way: its length came from the container (which includes the sound) and its sound was padded but never trimmed.
+**Rules:** (1) Every fade, element length and batch cut is a whole number of output frames (`resolve_cuts`/`resolveCuts` round with `floor(x + 0.5)`). (2) Every xfade offset is written by `xfade_offset()`, half a frame early: an offset exactly on a frame's pts tips either way (a compatibility correction, not documented FFmpeg behaviour). (3) A file read whole is measured by its video stream, and every element's sound is `apad` + `atrim` to that length. (4) Cut batch segments by `trim=start_frame=`. (5) Write lengths with 6 decimals.
+**Whole frames alone is not the fix:** it removed the drift and left single cuts flipping by exactly one frame. Test with 20+ clips; a 6-clip film missed the batch-boundary flip.
+**Run it:** `_test_av_sync.py` (5 ms bar; `--neg295 <dir with the previous pipeline/>` must fail), `_test_cuts.py`.
+**Test-source trap:** AAC in a synthetic `.mkv` shifts the source's own sound by -12 ms (encoder priming), which reads as a pipeline fault. Measure the source alone first; use PCM sound for `.mkv` clap sources.
+
+---
+
 ## Pipeline — `-c copy -shortest` on the segmented mux let a slightly short sound cut the picture; an unrelated timing bug was hiding it (#291)
 
 **Problem:** the closing fade adds 4 frames to the picture but 0.1 s to the sound, so with AAC rounding the sound ended a few ms early, `-shortest` cut the picture and the #114 drift guard aborted the render. The 0.1 s opening-fade delay made the sound longer whenever an opening fade was on, so only close-only films failed until that delay was fixed.

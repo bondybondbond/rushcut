@@ -1,5 +1,5 @@
 {
-  "_comment": "#284 shared transition-length table. Held by pipeline/_test_cuts.py (resolve_cuts) and src/utils/filmDuration.selftest.ts (resolveCuts). elements: seconds in film order, null = card whose length derives from its cuts. Expected cut: \"full\" = 1.5 s, an integer = that many output frames, 0 = hard cut / no fade.",
+  "_comment": "#284 shared transition-length table. Held by pipeline/_test_cuts.py (resolve_cuts) and src/utils/filmDuration.selftest.ts (resolveCuts). elements: seconds in film order, null = card whose length derives from its cuts. Expected cut: \"full\" = 1.5 s in whole output frames, floor(1.5 x fps + 0.5) (#295), an integer = that many output frames, 0 = hard cut / no fade.",
   "cases": [
     { "name": "reported shape: card, 2.302 s clip, long clips", "fps": "30000/1001", "between": true, "open": false, "close": false,
       "elements": [null, 2.302, 6, 6, 6], "expect": { "open": 0, "between": [17, 17, "full", "full"], "close": 0 } },
@@ -38,6 +38,14 @@
     { "name": "60 fps output", "fps": "60", "between": true, "open": false, "close": false,
       "elements": [6, 2.302, 6], "expect": { "open": 0, "between": [34, 34], "close": 0 } },
     { "name": "25 fps output, exactly 4.5 s stays full", "fps": "25", "between": true, "open": false, "close": false,
-      "elements": [6, 4.5, 6], "expect": { "open": 0, "between": ["full", "full"], "close": 0 } }
+      "elements": [6, 4.5, 6], "expect": { "open": 0, "between": ["full", "full"], "close": 0 } },
+    { "name": "25 fps output: full is 38 frames (37.5 tie), long clips", "fps": "25", "between": true, "open": true, "close": true,
+      "elements": [6, 6, 6], "expect": { "open": "full", "between": ["full", "full"], "close": "full" } },
+    { "name": "25 fps output: 4.4 s clip mid film", "fps": "25", "between": true, "open": false, "close": false,
+      "elements": [6, 4.4, 6], "expect": { "open": 0, "between": [36, 36], "close": 0 } },
+    { "name": "59.94 fps output: long clips full (90 frames)", "fps": "60000/1001", "between": true, "open": false, "close": false,
+      "elements": [6, 6, 6], "expect": { "open": 0, "between": ["full", "full"], "close": 0 } },
+    { "name": "59.94 fps output: 3 s clip mid film", "fps": "60000/1001", "between": true, "open": false, "close": false,
+      "elements": [6, 3.0, 6], "expect": { "open": 0, "between": [45, 45], "close": 0 } }
   ]
 }

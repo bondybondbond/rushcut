@@ -60,6 +60,8 @@ function tcfg(over: Partial<TransitionConfig> = {}): TransitionConfig {
   return { between: "none", opening: "none", closing: "none", shuffleBetween: false, ...over };
 }
 
+/** #295: a full cut at the preview's 29.97 fps: 45 whole frames. */
+const FULL = (45 * 1000 * 1001) / 30000;
 const A = clip("a", 0, 10_000);
 const B = clip("b", 2_000, 10_000); // trimmed 8000, non-zero in_ms
 const C = clip("c", 0, 12_000);
@@ -77,19 +79,19 @@ const D = clip("d", 0, 6_000);
 //       skipped (nothing to overlap).
 {
   // Independent strip-total recompute. Every clip here is longer than 4.5s, so (#284) each cut
-  // must be exactly 1500ms with a between transition and 0 without, and a card 1500 + its two
-  // cuts (3000 plain). Nothing is read back from the item's own fade fields.
+  // must be exactly the full 45 frames (#295) with a between transition and 0 without, and a card
+  // 1500 + its two cuts (3000 plain). Nothing is read back from the item's own fade fields.
   function stripTotal(film: Clip[], tc: TransitionConfig, cards: PlacedCard[]): number {
     const on = tc.between !== "none" || tc.shuffleBetween;
     const seq = buildSequence(film, tc, cards); // item ORDER only
     const n = seq.items.length;
     return seq.items.reduce((sum, it, i) => {
-      const left = i > 0 || tc.opening !== "none" ? 1500 : 0;
-      const right = i < n - 1 || tc.closing !== "none" ? 1500 : 0;
+      const left = i > 0 || tc.opening !== "none" ? FULL : 0;
+      const right = i < n - 1 || tc.closing !== "none" ? FULL : 0;
       const native = it.clip
         ? (it.clip.out_ms ?? it.clip.duration_ms) - (it.clip.in_ms ?? 0)
         : on ? 1500 + left + right : 3000;
-      return sum + native - (on && i < n - 1 ? 1500 : 0);
+      return sum + native - (on && i < n - 1 ? FULL : 0);
     }, 0);
   }
 
@@ -140,8 +142,8 @@ const D = clip("d", 0, 6_000);
 // --- #243: 1 clip, no card never overlaps; 1 clip + a card does (negative + positive) ----
 check("#243 1 clip, no card, crossfade -> no overlap",
   buildSequence([A], tcfg({ between: "crossfade" }), []).items.every((i) => i.fadeInMs === 0 && i.fadeOutMs === 0));
-check("#243 1 clip + 1 card, crossfade -> overlap 1500",
-  buildSequence([A], tcfg({ between: "crossfade" }), [card("k0", "a")]).items[0].fadeOutMs === 1500);
+check("#243 1 clip + 1 card, crossfade -> full overlap",
+  Math.abs(buildSequence([A], tcfg({ between: "crossfade" }), [card("k0", "a")]).items[0].fadeOutMs - FULL) < 1e-6);
 
 // --- AC1: round-trip filmToItem <-> itemToFilm, offset-bounded ---------------
 {
@@ -446,7 +448,7 @@ check("#243 1 clip + 1 card, crossfade -> overlap 1500",
   const region = cardTimingAt(withCard, withCard.items.find((i) => i.kind === "card")!.filmStartMs)!.regionMs;
   check(
     "#160 fade anchor shifts later by exactly the card region when a mid-roll card is present",
-    region === 3_000 && Math.abs((anchorWithCard - anchorNoCard) - region) < 1e-6,
+    Math.abs(region - (1_500 + FULL)) < 1e-6 && Math.abs((anchorWithCard - anchorNoCard) - region) < 1e-6,
     `delta=${anchorWithCard - anchorNoCard} region=${region}`,
   );
   check(
