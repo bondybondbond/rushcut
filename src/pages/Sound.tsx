@@ -191,6 +191,11 @@ export default function Sound() {
   // a spurious snap right at the card/clip boundary where a bad correction is most
   // visible.
   const reconcileGateUntilRef = useRef(0);
+  // #278: a cross-clip seek during playback is loading its target clip into the other slot. While
+  // set, the old clip is paused and frozen on screen, the clock holds at the click, and nothing
+  // (rAF advance, timeupdate, ended, reconcile) may act on the old clip. Cleared by the reveal,
+  // a newer seek, stop/start, or a load failure.
+  const seekPendingRef = useRef<{ targetFilmMs: number; idx: number; slot: "a" | "b"; gen: number; reload: (srcUrl: string) => void } | null>(null);
   // #174 Gate 3 (finding #10): DEV-only one-writer guard. Every write to the
   // needle state goes through `setSeqNeedle(ms, owner)`; a write from any path
   // outside this allowlist is the #164/#166 "second needle writer" regression and
@@ -319,6 +324,7 @@ export default function Sound() {
 
   // #197: leaving the screen mid-fade must not leave animation frames / timers running.
   useEffect(() => () => {
+    seekPendingRef.current = null; // #278
     slotFadeCancelRef.current?.();
     tailRampCancelRef.current?.();
     if (tailPauseTimerRef.current !== null) clearTimeout(tailPauseTimerRef.current);
@@ -386,7 +392,7 @@ export default function Sound() {
       let seatMs = seqClockRef.current.seqTimeMs;
       const seq = filmSeqRef.current;
       const v = getFilmVideo(activeFilmSlotRef.current);
-      if (nowVisible && seq && v && v.readyState >= 2 && !cardHoldRef.current
+      if (nowVisible && seq && v && v.readyState >= 2 && !cardHoldRef.current && !seekPendingRef.current
           && performance.now() >= reconcileGateUntilRef.current) {
         seatMs = mediaToFilm(seq, filmPlayIdxRef.current, v.currentTime * 1000);
       }
@@ -410,7 +416,7 @@ export default function Sound() {
         const ceilMs = activeItem && !cardHoldRef.current ? activeItem.filmEndMs : seq.totalMs;
         seqClockRef.current = advanceSequenceClock(seqClockRef.current, performance.now(), {
           visible: seqVisibleRef.current,
-          isPlaying: filmPlayingRef.current && !cardHoldRef.current,
+          isPlaying: filmPlayingRef.current && !cardHoldRef.current && !seekPendingRef.current, // #278: hold at the click while the target loads
           totalMs: Math.min(seq.totalMs, ceilMs),
         });
         // #197: start the advance from this frame loop (~60 Hz) instead of waiting for the
@@ -422,7 +428,7 @@ export default function Sound() {
         // playing under the fade. The video's own timeupdate/ended stays as a fallback (see
         // advanceFilmClipRough).
         if (
-          activeItem && filmPlayingRef.current && !cardHoldRef.current &&
+          activeItem && filmPlayingRef.current && !cardHoldRef.current && !seekPendingRef.current &&
           pendingGateSlotRef.current === null &&
           advanceFiredIdxRef.current !== filmPlayIdxRef.current
         ) {
@@ -581,6 +587,44 @@ export default function Sound() {
     if (!clip) return;
     const isActive = slot === activeFilmSlotRef.current;
 
+    // #278: the TARGET slot of a pending seek failed. It is not a background preload: a seek that
+    // never ends would leave the old clip frozen forever.
+    const pend = seekPendingRef.current;
+    if (pend && pend.slot === slot && pend.gen === slotGenRef.current[slot]) {
+      if (v.dataset.usingSource === "1" || !clip.proxy_path) {
+        // Source failed too: end the seek. The old clip never resumes.
+        console.warn("[sound] seek target failed to load, skipping clip", clip.id);
+        seekPendingRef.current = null;
+        slotGenRef.current[slot]++;
+        if (pendingGateSlotRef.current === slot) pendingGateSlotRef.current = null;
+        const seqE = filmSeqRef.current;
+        if (filmPlayingRef.current) {
+          // Playing: continue through the existing skip-the-failed-clip rule, from the CLICKED
+          // clip. The music follows to where the failed clip's slot ends (a card or the next clip).
+          filmPlayIdxRef.current = pend.idx;
+          setFilmPlayIdx(pend.idx);
+          const endMs = seqE ? clipItem(seqE, pend.idx)?.filmEndMs : undefined;
+          if (endMs !== undefined && sound.mood !== "none") syncMusic("same-source-reanchor", { play: true, positionMs: endMs });
+          advanceFilmClipRough();
+        } else if (seqE) {
+          // Paused meanwhile: cancel the seek and go back to where the (frozen) old clip is.
+          const oldV = getFilmVideo(activeFilmSlotRef.current);
+          const backMs = mediaToFilm(seqE, filmPlayIdxRef.current, (oldV?.currentTime ?? 0) * 1000);
+          anchorSeqClock(backMs);
+          const failedV = getFilmVideo(slot);
+          if (failedV) delete failedV.dataset.clipId;
+          if (sound.mood !== "none") syncMusic("same-source-reanchor", { play: false, positionMs: backMs });
+        }
+        return;
+      }
+      // Proxy failed: restart the SAME seek load on the source file (new generation, listeners
+      // re-armed), so it lands on the clicked offset and runs the reveal whatever stage failed.
+      v.dataset.usingSource = "1";
+      setProxyFallbackClipId(clip.id);
+      pend.reload(convertFileSrc(clip.local_path));
+      return;
+    }
+
     if (v.dataset.usingSource === "1" || !clip.proxy_path) {
       // Already on the source (or no proxy to fall back from) and still failing.
       if (isActive && filmPlayingRef.current) {
@@ -618,7 +662,7 @@ export default function Sound() {
     slot: "a" | "b",
     thisGen: number,
     targetSec: number,
-    onReady: () => void,
+    onReady: (presentedSec?: number) => void,
   ) {
     const TOLERANCE_SEC = 0.05;
     const MAX_WAITS = 30;
@@ -641,7 +685,7 @@ export default function Sound() {
       }
       const frameTime = metadata?.mediaTime ?? v.currentTime;
       if (frameTime >= targetSec - TOLERANCE_SEC) {
-        onReady();
+        onReady(metadata?.mediaTime);
         return;
       }
       if (waits >= MAX_WAITS) {
@@ -733,7 +777,7 @@ export default function Sound() {
     v.load();
   }
 
-  function crossSeekToClip(idx: number, seekMs: number) {
+  function crossSeekToClip(idx: number, seekMs: number, targetFilmMs: number) {
     const filmClip = inFilmRef.current[idx];
     if (!filmClip) return;
     const currentSlot = activeFilmSlotRef.current;
@@ -742,34 +786,78 @@ export default function Sound() {
     const oldV = getFilmVideo(currentSlot);
     if (!newV) return;
 
-    const src = convertFileSrc(filmClip.proxy_path ?? filmClip.local_path);
-    slotGenRef.current[targetSlot]++;
-    const thisGen = slotGenRef.current[targetSlot];
+    // #278: seeking during playback. Freeze the outgoing clip on its last frame, hold the clock at
+    // the click, keep the incoming clip silent until it is revealed.
+    const playingAtSeek = filmPlayingRef.current;
+    let thisGen = 0;
+    const isPending = () =>
+      !playingAtSeek || (seekPendingRef.current?.gen === thisGen && seekPendingRef.current.slot === targetSlot);
 
-    newV.src = src;
-    stampSlot(newV, filmClip);
-    newV.addEventListener("loadedmetadata", () => {
-      if (slotGenRef.current[targetSlot] !== thisGen || !filmPlayingRef.current) return;
-      newV.addEventListener("seeked", () => {
-        if (slotGenRef.current[targetSlot] !== thisGen || !filmPlayingRef.current) return;
-        pendingGateSlotRef.current = targetSlot;
-        gateFrameRevealThen(newV, targetSlot, thisGen, seekMs / 1000, () => {
-          if (pendingGateSlotRef.current === targetSlot) pendingGateSlotRef.current = null;
-          filmPlayIdxRef.current = idx;
-          setFilmPlayIdx(idx);
-          activeFilmSlotRef.current = targetSlot;
-          newV.volume = Math.min(1, filmClip.clip_volume ?? 1.0);
-          setSlotVisible(targetSlot);
-          oldV?.pause();
-          const nextIdx = idx + 1;
-          if (nextIdx < inFilmRef.current.length) {
-            preloadIntoSlot(nextIdx, currentSlot);
+    const reveal = (presentedSec?: number) => {
+      if (!isPending()) return;
+      filmPlayIdxRef.current = idx;
+      setFilmPlayIdx(idx);
+      activeFilmSlotRef.current = targetSlot;
+      newV.volume = Math.min(1, filmClip.clip_volume ?? 1.0);
+      setSlotVisible(targetSlot);
+      oldV?.pause();
+      if (playingAtSeek) {
+        // Re-anchor the clock to the frame actually on screen (never behind the click), then start
+        // the music from the same point so needle, picture and music begin together.
+        const seq = filmSeqRef.current;
+        const presentedMs = presentedSec !== undefined && seq ? mediaToFilm(seq, idx, presentedSec * 1000) : targetFilmMs;
+        const anchorMs = Math.max(targetFilmMs, presentedMs);
+        anchorSeqClock(anchorMs);
+        reconcileGateUntilRef.current = performance.now() + 350;
+        resetFilmPlaybackRate();
+        if (sound.mood !== "none") {
+          syncMusic("same-source-reanchor", { play: filmPlayingRef.current, positionMs: anchorMs });
+        }
+        seekPendingRef.current = null;
+      }
+      const nextIdx = idx + 1;
+      if (nextIdx < inFilmRef.current.length) {
+        preloadIntoSlot(nextIdx, currentSlot);
+      }
+    };
+
+    // One load of the target clip. Called again (new generation) when the proxy fails and the source
+    // file must take over, so a late failure cannot leave the seek without listeners.
+    const load = (srcUrl: string) => {
+      slotGenRef.current[targetSlot]++;
+      const gen = slotGenRef.current[targetSlot];
+      thisGen = gen;
+      if (seekPendingRef.current && playingAtSeek) seekPendingRef.current.gen = gen;
+      newV.src = srcUrl;
+      stampSlot(newV, filmClip);
+      if (srcUrl !== convertFileSrc(filmClip.proxy_path ?? filmClip.local_path)) newV.dataset.usingSource = "1";
+      newV.addEventListener("loadedmetadata", () => {
+        if (slotGenRef.current[targetSlot] !== gen || !isPending()) return;
+        if (!filmPlayingRef.current && !playingAtSeek) return;
+        newV.addEventListener("seeked", () => {
+          if (slotGenRef.current[targetSlot] !== gen || !isPending()) return;
+          if (!filmPlayingRef.current) {
+            // Paused during the load: show the clicked frame but stay paused.
+            if (playingAtSeek) reveal(undefined);
+            return;
           }
-        });
+          pendingGateSlotRef.current = targetSlot;
+          gateFrameRevealThen(newV, targetSlot, gen, seekMs / 1000, (presentedSec) => {
+            if (pendingGateSlotRef.current === targetSlot) pendingGateSlotRef.current = null;
+            reveal(presentedSec);
+          });
+        }, { once: true });
+        newV.currentTime = seekMs / 1000;
       }, { once: true });
-      newV.currentTime = seekMs / 1000;
-    }, { once: true });
-    newV.load();
+      newV.load();
+    };
+
+    if (playingAtSeek) {
+      newV.volume = 0;
+      seekPendingRef.current = { targetFilmMs, idx, slot: targetSlot, gen: 0, reload: load };
+      oldV?.pause();
+    }
+    load(convertFileSrc(filmClip.proxy_path ?? filmClip.local_path));
   }
 
   function stopPreview() {
@@ -887,6 +975,8 @@ export default function Sound() {
     // buffered/preloaded slot firing `ended` post-seek). Without this, the advance
     // state machine plays one extra clip with no music sync. See U6 follow-up Bug A.
     if (!filmPlayingRef.current) return;
+    // #278: the outgoing clip is frozen while a seek loads; its end must not advance anything.
+    if (seekPendingRef.current) return;
 
     // #150 idempotency guard: already parked on a card — a stray re-entrant tick must
     // be a no-op, not a second transition. filmPlayIdxRef is never mutated while
@@ -972,7 +1062,7 @@ export default function Sound() {
     // so a mid-seek `timeupdate` carrying an intermediate currentTime can't reach the
     // playhead. The one same-clip direct-seek path (seekToFilmMs) sets the needle
     // explicitly first, so a trailing timeupdate only re-affirms the same position.
-    if (!filmPlayingRef.current || slot !== activeFilmSlotRef.current) return;
+    if (!filmPlayingRef.current || slot !== activeFilmSlotRef.current || seekPendingRef.current) return;
     const clip = inFilmRef.current[filmPlayIdxRef.current];
     if (!clip) return;
 
@@ -1163,6 +1253,7 @@ export default function Sound() {
   function startFilmPlayback() {
     stopPreview(); // stop any mood chip preview
     cancelPreviewFades(); // #197
+    seekPendingRef.current = null; // #278
     hasPlayedRef.current = true;
     filmPlayingRef.current = true;
     setCardHold(null); // #150: any stale hold from a prior playback session is moot
@@ -1231,7 +1322,8 @@ export default function Sound() {
 
   function resumeFilmPlayback() {
     filmPlayingRef.current = true;
-    getFilmVideo(activeFilmSlotRef.current)?.play().catch(() => {});
+    // #278: while a seek is loading the active slot holds the OLD clip; it must not resume.
+    if (!seekPendingRef.current) getFilmVideo(activeFilmSlotRef.current)?.play().catch(() => {});
     // Also resume the slot mid-frame-reveal-gate (#91), if any — pauseFilmPlayback
     // paused it too, and without resuming it here that pending advance/load would
     // never resolve. Only the slot the gate is actually tracking, never a merely
@@ -1246,7 +1338,8 @@ export default function Sound() {
     // expected src and reconcile via syncMusic instead of a bare play().
     {
       const ma = musicAudioRef.current;
-      if (ma && sound.mood !== "none") {
+      // #278: music restarts at the reveal of a pending seek, not here.
+      if (ma && sound.mood !== "none" && !seekPendingRef.current) {
         const expectedSrc =
           sound.mood === "custom" && sound.customPath
             ? convertFileSrc(sound.customPath)
@@ -1419,6 +1512,7 @@ export default function Sound() {
 
   function stopFilmPlayback() {
     cancelPreviewFades(); // #197
+    seekPendingRef.current = null; // #278
     filmPlayingRef.current = false;
     pendingGateSlotRef.current = null;
     setCardHold(null); // #150: stopping mid-hold must not leave a stale overlay/pending index
@@ -1452,6 +1546,19 @@ export default function Sound() {
 
     // A seek is a legitimate exit from a card hold (and from any running crossfade, #197).
     cancelPreviewFades();
+    // #278: a newer seek supersedes a pending one: drop its load (generation bump) and stop the
+    // silent incoming element.
+    const prevPending = seekPendingRef.current;
+    if (prevPending) {
+      slotGenRef.current[prevPending.slot]++;
+      const prevV = getFilmVideo(prevPending.slot);
+      prevV?.pause();
+      // The abandoned load leaves that element holding the wrong clip/offset (and muted): forget
+      // which clip it holds so a later promotion cold-loads it instead of playing it as is.
+      if (prevV) { delete prevV.dataset.clipId; prevV.muted = false; }
+      if (pendingGateSlotRef.current === prevPending.slot) pendingGateSlotRef.current = null;
+      seekPendingRef.current = null;
+    }
     setCardHold(null);
     pendingCardAdvanceIdxRef.current = null;
     pendingCardRunRef.current = []; // #184
@@ -1527,7 +1634,16 @@ export default function Sound() {
       syncMusic("new-source", { play: sound.mood !== "none", positionMs: clamped });
     } else {
       const stillPlaying = filmPlayingRef.current && !isFilmPaused;
-      syncMusic("same-source-reanchor", { play: stillPlaying, positionMs: clamped });
+      if (stillPlaying && filmPlayIdxRef.current !== idx) {
+        // #278: cross-clip seek during playback: music is silent until the clicked clip appears,
+        // then restarts with it (see crossSeekToClip's reveal).
+        syncMusic("pause", { play: false, positionMs: 0 });
+        // Pre-position (silently) at the click so the reveal only has to press play: a seek on the
+        // audio element can take a few hundred ms.
+        syncMusic("same-source-reanchor", { play: false, positionMs: clamped });
+      } else {
+        syncMusic("same-source-reanchor", { play: stillPlaying, positionMs: clamped });
+      }
     }
 
     if (wasIdle) {
@@ -1554,7 +1670,7 @@ export default function Sound() {
       setFilmPlayIdx(idx);
     } else {
       // Different clip — use crossSeekToClip (outgoing frame stays visible until new frame ready)
-      crossSeekToClip(idx, seekMs);
+      crossSeekToClip(idx, seekMs, clamped);
     }
   }
 

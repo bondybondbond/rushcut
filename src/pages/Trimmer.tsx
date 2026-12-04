@@ -189,6 +189,11 @@ export default function Trimmer() {
   // Seek-in-progress flag: suppresses onTimeUpdate from overwriting setCurrentMs while
   // the browser is still seeking (prevents the playhead "jump forward then back" stutter).
   const isSeekingRef = useRef(false);
+  // #278: a cross-clip seek during playback is loading its target clip into the other slot. While
+  // set, the old clip is paused and frozen on screen, the clock holds at the click, and nothing
+  // (rAF advance, timeupdate, reconcile, the old element's pause event) may act on the old clip.
+  // Cleared by the reveal, a newer seek, film-mode exit, unmount, or a load failure.
+  const seekPendingRef = useRef<{ targetFilmMs: number; idx: number; slot: "a" | "b"; gen: number; reload: (srcUrl: string) => void } | null>(null);
 
   useEffect(() => {
     if (!projectId) return;
@@ -765,6 +770,22 @@ export default function Trimmer() {
   }
 
   function togglePlay() {
+    // #278: while a seek is loading, the active slot still holds the OLD clip -- never play or
+    // pause that one. Pause/resume the incoming slot's load; the reveal reads the current intent.
+    const pendT = seekPendingRef.current;
+    if (viewMode === "film" && pendT) {
+      if (isPlayingRef.current) {
+        filmVideoARef.current?.pause();
+        filmVideoBRef.current?.pause();
+        setIsPlaying(false);
+        isPlayingRef.current = false;
+      } else {
+        getFilmVideo(pendT.slot)?.play().catch(() => {});
+        setIsPlaying(true);
+        isPlayingRef.current = true;
+      }
+      return;
+    }
     // #150: the play/pause button while parked on a card, instead of falling through to
     // the raw v.paused/v.play() branch below (which has no clip parked to resume).
     if (viewMode === "film" && cardHold) {
@@ -1008,7 +1029,7 @@ export default function Trimmer() {
     thisGen: number,
     targetSec: number,
     isValid: () => boolean,
-    onReady: () => void,
+    onReady: (presentedSec?: number) => void,
   ) {
     const TOLERANCE_SEC = 0.05;
     const MAX_WAITS = 30;
@@ -1025,7 +1046,7 @@ export default function Trimmer() {
       const frameTime = metadata?.mediaTime ?? v.currentTime;
       if (frameTime >= targetSec - TOLERANCE_SEC) {
         diagLog(`gate-ok slot=${slot} gen=${thisGen} fires=${waits + 1}`);
-        onReady();
+        onReady(metadata?.mediaTime);
         return;
       }
       if (waits >= MAX_WAITS) {
@@ -1104,7 +1125,7 @@ export default function Trimmer() {
    * confirms the new slot has rendered the seek-target frame. Eliminates the
    * frame-0 flash that occurs when loading into the active slot.
    */
-  function crossSeekToClip(idx: number, seekMs: number, shouldPlay = true) {
+  function crossSeekToClip(idx: number, seekMs: number, shouldPlay = true, pendingFilmMs?: number) {
     const filmClip = inFilmRef.current[idx];
     if (!filmClip) return;
     const currentSlot = activeFilmSlotRef.current;
@@ -1116,44 +1137,76 @@ export default function Trimmer() {
     // the prime window for doubled GPU decode load under heavy seeking.
     diagLog(`cross-seek idx=${idx} from=${currentSlot} to=${targetSlot} seekMs=${seekMs}`);
 
-    const src = convertFileSrc(filmClip.proxy_path ?? filmClip.local_path);
-    slotGenRef.current[targetSlot]++;
-    const thisGen = slotGenRef.current[targetSlot];
+    // #278: seek during playback. Set the pending flag BEFORE pausing, so the old element's native
+    // 'pause' event does not read as the user pausing (see the onPause guards).
+    const duringPlay = pendingFilmMs !== undefined;
+    let thisGen = 0;
+    const isCurrent = () =>
+      filmModeRef.current && slotGenRef.current[targetSlot] === thisGen &&
+      (!duringPlay || (seekPendingRef.current?.gen === thisGen && seekPendingRef.current.slot === targetSlot));
 
-    // Do NOT touch currentSlot's opacity — leave outgoing frame visible.
-    stampSlot(newV, filmClip);
-    newV.src = src;
-    newV.addEventListener("loadedmetadata", () => {
-      if (slotGenRef.current[targetSlot] !== thisGen || !filmModeRef.current) return;
-      newV.addEventListener("seeked", () => {
-        if (slotGenRef.current[targetSlot] !== thisGen || !filmModeRef.current) return;
-        newV.muted = true; // suppress audio during rVFC frame-detect phase
-        gateFrameRevealThen(newV, targetSlot, thisGen, seekMs / 1000,
-          () => filmModeRef.current && slotGenRef.current[targetSlot] === thisGen,
-          () => {
-          filmPlayIdxRef.current = idx;
-          setFilmPlayIdx(idx);
-          setCurrentMs(seekMs); // cursor lands at click position before onTimeUpdate resumes
-          activeFilmSlotRef.current = targetSlot;
-          setSlotVisible(targetSlot);
-          newV.muted = false; // restore audio now that the correct frame is displayed
-          isSeekingRef.current = false;
-          // gateFrameRevealThen called play() for its rVFC mechanism — reconcile state:
-          // if we should be playing, force setIsPlaying(true) because onPlay fired before
-          // activeFilmSlot was updated so its slot guard failed to update state.
-          // if we should be paused, undo the play() call now that we've revealed the frame.
-          if (shouldPlay) setIsPlaying(true);
-          else newV.pause();
-          oldV?.pause();
-          const nextIdx = idx + 1;
-          if (nextIdx < inFilmRef.current.length) {
-            preloadIntoSlot(nextIdx, currentSlot);
-          }
-        });
+    const reveal = (presentedSec?: number) => {
+      filmPlayIdxRef.current = idx;
+      setFilmPlayIdx(idx);
+      setCurrentMs(seekMs); // cursor lands at click position before onTimeUpdate resumes
+      activeFilmSlotRef.current = targetSlot;
+      setSlotVisible(targetSlot);
+      newV.muted = false; // restore audio now that the correct frame is displayed
+      isSeekingRef.current = false;
+      // gateFrameRevealThen called play() for its rVFC mechanism — reconcile state:
+      // if we should be playing, force setIsPlaying(true) because onPlay fired before
+      // activeFilmSlot was updated so its slot guard failed to update state.
+      // if we should be paused, undo the play() call now that we've revealed the frame.
+      // #278: for a seek during playback read the CURRENT intent (the user may have paused).
+      const playNow = duringPlay ? isPlayingRef.current : shouldPlay;
+      if (playNow) setIsPlaying(true);
+      else newV.pause();
+      oldV?.pause();
+      if (duringPlay) {
+        // Re-anchor the clock to the frame actually on screen (never behind the click).
+        const seq = filmSeqRef.current;
+        const presentedMs = presentedSec !== undefined && seq ? mediaToFilm(seq, idx, presentedSec * 1000) : pendingFilmMs;
+        anchorSeqClock(Math.max(pendingFilmMs, presentedMs));
+        resetFilmPlaybackRate();
+        seekPendingRef.current = null;
+      }
+      const nextIdx = idx + 1;
+      if (nextIdx < inFilmRef.current.length) {
+        preloadIntoSlot(nextIdx, currentSlot);
+      }
+    };
+
+    // One load of the target clip. Called again (new generation) when the proxy fails and the source
+    // file must take over, so a late failure cannot leave the seek without listeners.
+    const load = (srcUrl: string) => {
+      slotGenRef.current[targetSlot]++;
+      const gen = slotGenRef.current[targetSlot];
+      thisGen = gen;
+      if (duringPlay && seekPendingRef.current) seekPendingRef.current.gen = gen;
+      // Do NOT touch currentSlot's opacity — leave outgoing frame visible.
+      stampSlot(newV, filmClip);
+      if (srcUrl !== convertFileSrc(filmClip.proxy_path ?? filmClip.local_path)) newV.dataset.usingSource = "1";
+      newV.src = srcUrl;
+      newV.addEventListener("loadedmetadata", () => {
+        if (!isCurrent()) return;
+        newV.addEventListener("seeked", () => {
+          if (!isCurrent()) return;
+          newV.muted = true; // suppress audio during rVFC frame-detect phase
+          gateFrameRevealThen(newV, targetSlot, gen, seekMs / 1000, () => gen === thisGen && isCurrent(), reveal);
+          // Paused while the load was in flight: keep the gate's own play() from running the clip.
+          if (duringPlay && !isPlayingRef.current) newV.pause();
+        }, { once: true });
+        newV.currentTime = seekMs / 1000;
       }, { once: true });
-      newV.currentTime = seekMs / 1000;
-    }, { once: true });
-    newV.load();
+      newV.load();
+    };
+
+    if (duringPlay) {
+      newV.muted = true; // the incoming clip stays silent until it is revealed
+      seekPendingRef.current = { targetFilmMs: pendingFilmMs, idx, slot: targetSlot, gen: 0, reload: load };
+      oldV?.pause();
+    }
+    load(convertFileSrc(filmClip.proxy_path ?? filmClip.local_path));
   }
 
   /** Pre-load clip[idx] into `slot` and seek to in_ms — do not play. */
@@ -1403,6 +1456,8 @@ export default function Trimmer() {
     // second transition. filmPlayIdxRef is never mutated while cardHold is set, so
     // this is also true by construction — the explicit check just makes it self-evident.
     if (cardHold) return;
+    // #278: the outgoing clip is frozen while a seek loads; its end must not advance anything.
+    if (seekPendingRef.current) return;
 
     // #197: the frame loop (viaClock) normally starts the advance; a second trigger for the same
     // clip (its own timeupdate, or the error handler) must be a no-op once one has fired.
@@ -1477,6 +1532,39 @@ export default function Trimmer() {
     const isActive = slot === activeFilmSlotRef.current;
     const gen = slotGenRef.current[slot];
 
+    // #278: the TARGET slot of a pending seek failed. It is not a background preload: a seek that
+    // never ends would leave the old clip frozen forever.
+    const pend = seekPendingRef.current;
+    if (pend && pend.slot === slot && pend.gen === gen) {
+      if (v.dataset.usingSource === "1" || !clip.proxy_path) {
+        // Source failed too: end the seek. The old clip never resumes.
+        console.warn("[film] seek target failed to load, skipping clip", clip.id);
+        seekPendingRef.current = null;
+        slotGenRef.current[slot]++;
+        isSeekingRef.current = false;
+        if (isPlayingRef.current) {
+          // Playing: continue through the existing skip-the-failed-clip rule, from the CLICKED clip.
+          filmPlayIdxRef.current = pend.idx;
+          setFilmPlayIdx(pend.idx);
+          advanceFilmClip();
+        } else {
+          // Paused meanwhile: cancel the seek and go back to where the (frozen) old clip is.
+          const seqE = filmSeqRef.current;
+          const oldV = getFilmVideo(activeFilmSlotRef.current);
+          if (seqE) anchorSeqClock(mediaToFilm(seqE, filmPlayIdxRef.current, (oldV?.currentTime ?? 0) * 1000));
+          delete v.dataset.clipId;
+          v.muted = false;
+        }
+        return;
+      }
+      // Proxy failed: restart the SAME seek load on the source file (new generation, listeners
+      // re-armed), so it lands on the clicked offset and runs the reveal whatever stage failed.
+      v.dataset.usingSource = "1";
+      setProxyFallbackClipId(clip.id);
+      pend.reload(convertFileSrc(clip.local_path));
+      return;
+    }
+
     if (v.dataset.usingSource === "1" || !clip.proxy_path) {
       // Already on the source (or no proxy to fall back from) and still failing.
       // Double-fire guard: React can dispatch onError more than once for the same
@@ -1510,7 +1598,7 @@ export default function Trimmer() {
   }
 
   function handleFilmTimeUpdate(slot: "a" | "b", currentTimeSec: number) {
-    if (!filmModeRef.current || slot !== activeFilmSlotRef.current) return;
+    if (!filmModeRef.current || slot !== activeFilmSlotRef.current || seekPendingRef.current) return;
     const filmClip = inFilmRef.current[filmPlayIdxRef.current];
     if (!filmClip) return;
     const outSec = (filmClip.out_ms ?? filmClip.duration_ms) / 1000;
@@ -1584,6 +1672,18 @@ export default function Trimmer() {
     // seek, cross-slot seek); reconcile() corrects any sub-frame seek-landing error
     // once the <video> reports its real post-`seeked` position.
     cancelPreviewFades(); // #197: a seek ends any running crossfade and re-arms the end-of-clip advance
+    // #278: a newer seek supersedes a pending one: drop its load (generation bump) and stop the
+    // incoming element it was loading.
+    const prevPending = seekPendingRef.current;
+    if (prevPending) {
+      slotGenRef.current[prevPending.slot]++;
+      const prevV = getFilmVideo(prevPending.slot);
+      prevV?.pause();
+      // The abandoned load leaves that element holding the wrong clip/offset (and muted): forget
+      // which clip it holds so a later promotion cold-loads it instead of playing it as is.
+      if (prevV) { delete prevV.dataset.clipId; prevV.muted = false; }
+      seekPendingRef.current = null;
+    }
     anchorSeqClock(filmMs);
     resetFilmPlaybackRate();
     const clips_ = inFilmRef.current;
@@ -1598,6 +1698,30 @@ export default function Trimmer() {
     const hit = items.find((it, k) => filmMs < it.filmEndMs || k === items.length - 1);
     if (!hit) return;
 
+    if (hit.kind === "card" && hit.card && isPlaying && !forcePlay) {
+      // #278: a seek onto a card during playback plays THROUGH it (owner, 2026-12-04), like the
+      // natural advance: the autoplay card-hold path, ticking from the clicked offset, then the
+      // pending promotion into the next clip. cardHoldAutoplayRef BEFORE pause() (see #150).
+      cardHoldAutoplayRef.current = true;
+      isSeekingRef.current = false;
+      filmVideoARef.current?.pause();
+      filmVideoBRef.current?.pause();
+      const runFromHere: PlacedCard[] = [];
+      let nextClipIdx = clips_.length; // trailing end-card sentinel
+      for (let k = hit.segIndex; k < items.length; k++) {
+        const it = items[k];
+        if (it.kind === "card" && it.card) runFromHere.push(it.card);
+        else if (it.kind === "clip") { nextClipIdx = it.index; break; }
+      }
+      pendingCardAdvanceIdxRef.current = nextClipIdx;
+      pendingCardRunRef.current = runFromHere.slice(1);
+      stopCardHoldTicker();
+      setCardHoldElapsedMs(0);
+      lastCardFaceRef.current = { color: hit.card.color, text: hit.card.text, subtitle: hit.card.subtitle };
+      setCardHold({ filmMs: hit.filmStartMs, color: hit.card.color, text: hit.card.text, subtitle: hit.card.subtitle });
+      startCardHoldTicker(Math.max(0, filmMs - hit.filmStartMs), hit.filmStartMs);
+      return;
+    }
     if (hit.kind === "card" && hit.card) {
       activeFilmVideo()?.pause();
       setIsPlaying(false);
@@ -1643,7 +1767,7 @@ export default function Trimmer() {
       // Loads into the OPPOSITE slot while outgoing frame stays visible;
       // swap only when the new slot's compositor frame is at/near seekTo.
       // onReady resets isSeekingRef and reconciles play state.
-      crossSeekToClip(i, seekToMs, wasPlaying);
+      crossSeekToClip(i, seekToMs, wasPlaying, isPlayingRef.current && !forcePlay ? filmMs : undefined);
     }
   }
 
@@ -1689,6 +1813,7 @@ export default function Trimmer() {
 
   // #197: leaving the screen mid-fade must not leave animation frames / timers running.
   useEffect(() => () => {
+    seekPendingRef.current = null; // #278
     slotFadeCancelRef.current?.();
     tailRampCancelRef.current?.();
     if (tailPauseTimerRef.current !== null) clearTimeout(tailPauseTimerRef.current);
@@ -1789,7 +1914,7 @@ export default function Trimmer() {
       // readyState >= HAVE_CURRENT_DATA (2): guard against a mid-promotion slot
       // whose currentTime is still 0/stale for a few frames (Round 2.5) -- that
       // would snap the clock back to the clip's film-start.
-      if (nowVisible && seq && v && v.readyState >= 2 && !cardHoldRef.current && !isSeekingRef.current) {
+      if (nowVisible && seq && v && v.readyState >= 2 && !cardHoldRef.current && !isSeekingRef.current && !seekPendingRef.current) {
         seatMs = mediaToFilm(seq, filmPlayIdxRef.current, v.currentTime * 1000);
       }
       seqClockRef.current = { seqTimeMs: seatMs, lastSampleMs: performance.now() };
@@ -1812,7 +1937,7 @@ export default function Trimmer() {
         const ceilMs = activeItem && !cardHoldRef.current ? activeItem.filmEndMs : seq.totalMs;
         seqClockRef.current = advanceSequenceClock(seqClockRef.current, performance.now(), {
           visible: seqVisibleRef.current,
-          isPlaying: isPlayingRef.current && !cardHoldRef.current,
+          isPlaying: isPlayingRef.current && !cardHoldRef.current && !seekPendingRef.current, // #278: hold at the click while the target loads
           totalMs: Math.min(seq.totalMs, ceilMs),
         });
         // #197: start the advance from this frame loop (~60 Hz) instead of waiting for the
@@ -1824,7 +1949,7 @@ export default function Trimmer() {
         // playing under the fade. The video's own timeupdate/ended stays as a fallback (see
         // advanceFilmClip).
         if (
-          activeItem && filmModeRef.current && isPlayingRef.current && !cardHoldRef.current &&
+          activeItem && filmModeRef.current && isPlayingRef.current && !cardHoldRef.current && !seekPendingRef.current &&
           advanceFiredIdxRef.current !== filmPlayIdxRef.current
         ) {
           const av = getFilmVideo(activeFilmSlotRef.current);
@@ -1858,6 +1983,7 @@ export default function Trimmer() {
   // Enter/exit film mode
   useEffect(() => {
     filmModeRef.current = viewMode === "film";
+    seekPendingRef.current = null; // #278: leaving (or entering) film mode drops any pending seek
     cancelPreviewFades(); // #197
     if (viewMode === "film") {
       // Leaving clip mode: pause + hide the clip slots (clip mode is no longer active, so
@@ -2230,8 +2356,8 @@ export default function Trimmer() {
               // advanceFilmClip's card branch already returned, so it must not stomp isPlaying
               // back to false mid-autoplay. Skip while a card hold is active; togglePlay's own
               // card branch is the sole owner of isPlaying in that state.
-              onPause={() => { if (activeFilmSlotRef.current === "a" && !cardHoldAutoplayRef.current) setIsPlaying(false); }}
-              onPlay={() => { if (activeFilmSlotRef.current === "a" && !cardHoldAutoplayRef.current) setIsPlaying(true); }}
+              onPause={() => { if (activeFilmSlotRef.current === "a" && !cardHoldAutoplayRef.current && !seekPendingRef.current) setIsPlaying(false); }}
+              onPlay={() => { if (activeFilmSlotRef.current === "a" && !cardHoldAutoplayRef.current && !seekPendingRef.current) setIsPlaying(true); }}
               onTimeUpdate={(e) => {
                 if (activeFilmSlotRef.current !== "a") return;
                 const sec = (e.currentTarget as HTMLVideoElement).currentTime;
@@ -2250,8 +2376,8 @@ export default function Trimmer() {
               playsInline
               className="absolute inset-0 w-full h-full object-contain cursor-pointer"
               onClick={togglePlay}
-              onPause={() => { if (activeFilmSlotRef.current === "b" && !cardHoldAutoplayRef.current) setIsPlaying(false); }}
-              onPlay={() => { if (activeFilmSlotRef.current === "b" && !cardHoldAutoplayRef.current) setIsPlaying(true); }}
+              onPause={() => { if (activeFilmSlotRef.current === "b" && !cardHoldAutoplayRef.current && !seekPendingRef.current) setIsPlaying(false); }}
+              onPlay={() => { if (activeFilmSlotRef.current === "b" && !cardHoldAutoplayRef.current && !seekPendingRef.current) setIsPlaying(true); }}
               onTimeUpdate={(e) => {
                 if (activeFilmSlotRef.current !== "b") return;
                 const sec = (e.currentTarget as HTMLVideoElement).currentTime;
