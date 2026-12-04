@@ -389,7 +389,10 @@ export const config: WebdriverIO.Config = {
     sweepOrphanWebviews();
     await new Promise<void>((r) => setTimeout(r, 750)); // let file handles release
 
-    if (viteServer) viteServer.kill("SIGTERM");
+    // #298: Node's kill() only ends the cmd.exe wrapper (shell:true); the vite node child kept
+    // listening on :1420. Tree-kill the wrapper -- viteServer is set ONLY when this session
+    // spawned it, so a dev server that was already running is never touched.
+    if (viteServer?.pid) { killGuarded(viteServer.pid, ["cmd.exe"]); viteServer = undefined as unknown as ChildProcess; }
 
     // RC_QA_KEEP=1 (acceptance runner --keep) leaves the QA root for post-mortem; default deletes it.
     if (process.env.RC_QA_KEEP !== "1") { try { fs.rmSync(QA_ROOT, { recursive: true, force: true }); } catch {} }
