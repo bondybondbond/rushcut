@@ -571,7 +571,7 @@ def _amf_run_with_fallback(
         )
         if looks_like_native_crash(e):
             log.warning(
-                "[encoder] ffmpeg.exe exited %s with no error text: native crash "
+                "[encoder] ffmpeg.exe exited %s with no error text: native crash suspected "
                 "(through WSL, 5 = 0xC0000005 access violation); see Windows "
                 "Application log / %%LOCALAPPDATA%%\\CrashDumps; %s",
                 getattr(e, "returncode", "?"), label,
