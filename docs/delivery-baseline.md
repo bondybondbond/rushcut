@@ -373,3 +373,4 @@ u = unknown.
 | D294 | #294 | product | 2026-12-05 | forward | 0 | 0 | 27 | 620 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D293 | #293 | product | 2026-12-05 | forward | 0 | 1 | 28 | 610 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D283 | #283 #302 #303 | product | 2026-12-05 | forward | 0 | 0 | 34 | 159 | pending | pending | pending | unknown | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
+| D274 | #274 | product | 2026-12-05 | forward | 0 | 0 | 15 | 134 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
