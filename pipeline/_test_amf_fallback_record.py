@@ -166,6 +166,7 @@ check("partial first line with 'error' does not hide a crash", looks_like_native
 check("the same line in a short tail does count as an error line",
       not looks_like_native_crash(FFmpegError("x", 5, _frag + "frame=  1 fps=0\n")))
 check("exit 0 is never a crash", not looks_like_native_crash(FFmpegError("x", 0, "")))
+check("killed by a signal (-9) is not called a native crash", not looks_like_native_crash(FFmpegError("x", -9, BANNER)))
 import shutil  # noqa: E402
 
 shutil.rmtree(_work, ignore_errors=True)  # this test's own scratch (stand-in programs, stderr log)
@@ -180,6 +181,55 @@ check("run.py records amf_fallback_batches", re.search(r'"amf_fallback_batches":
 rsrc = (ROOT / "pipeline" / "render.py").read_text(encoding="utf-8")
 check("closure shares the module counter", "amf_fallback_batches = AMF_FALLBACK_BATCHES" in rsrc)
 check("no new ANALYSIS key", "amf_fallback_batches=" not in rsrc)
+
+print("(h) run.py main() writes the record, with a NON-ZERO fallback (fake run_pipeline, real main)")
+import json  # noqa: E402
+import tempfile as _tf  # noqa: E402
+from pipeline import run as run_mod  # noqa: E402
+
+_wd = Path(_tf.mkdtemp(prefix="rc282h_"))
+
+
+def _main_record(fallback_batches: int) -> dict:
+    """Run the real run.main() once; only run_pipeline is replaced. Returns the timing row."""
+    job_id = f"rc282h{fallback_batches}"
+    mf = _wd / f"{job_id}.json"
+    out = _wd / f"{job_id}-out.mp4"
+    mf.write_text(json.dumps({"job_id": job_id, "clips": [], "settings": {}, "output_path": str(out)}))
+    (_wd / "render-timing-log.jsonl").unlink(missing_ok=True)
+
+    def fake_run_pipeline(job, clips, clip_paths, on_progress=None, on_stage=None, on_analysis=None):
+        # what the real run_pipeline does at its start, then at its end
+        render.AMF_FALLBACK_BATCHES[0] = 0
+        render.AMF_FALLBACK_BATCHES[0] += fallback_batches
+        on_analysis(f"clips_used=1,clips_total=1,encoder=h264_amf,amf_fallback={1 if fallback_batches else 0}")
+        res = _wd / f"{job_id}-tmp.mp4"
+        res.write_bytes(b"x")
+        return res
+
+    saved_rp, saved_argv = render.run_pipeline, sys.argv
+    render.run_pipeline = fake_run_pipeline
+    sys.argv = ["run.py", "--job-id", job_id, "--manifest-path", str(mf)]
+    run_mod._analysis_buf.clear()  # one process per job in production; the test reuses this one
+    try:
+        run_mod.main()
+    except SystemExit as e:
+        check(f"main() exited cleanly ({fallback_batches})", e.code in (0, None), e.code)
+    finally:
+        render.run_pipeline, sys.argv = saved_rp, saved_argv
+    rows = (_wd / "render-timing-log.jsonl").read_text().splitlines()
+    return json.loads(rows[-1])
+
+
+_r1 = _main_record(1)
+check("fallback run: amf_fallback == 1", _r1.get("amf_fallback") == 1, _r1)
+check("fallback run: amf_fallback_batches == 1", _r1.get("amf_fallback_batches") == 1, _r1)
+_r0 = _main_record(0)  # a clean run straight after a fallback one
+check("clean run after it: amf_fallback == 0 and batches == 0",
+      _r0.get("amf_fallback") == 0 and _r0.get("amf_fallback_batches") == 0, _r0)
+check("run_pipeline resets the counter at its start (before any encode)",
+      re.search(r"AMF_FALLBACK_BATCHES\[0\]\s*=\s*0", rsrc) is not None)
+shutil.rmtree(_wd, ignore_errors=True)
 
 if failed:
     print(f"\nFAILED {len(failed)}: {failed}")

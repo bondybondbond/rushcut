@@ -43,8 +43,8 @@ def looks_like_native_crash(e: BaseException) -> bool:
     because build flags can contain words like "error".
     """
     code = getattr(e, "returncode", 0)
-    if not code:
-        return False
+    if not code or code < 0:
+        return False  # 0 = success; negative = killed by a Linux signal (not a Windows crash code)
     tail = getattr(e, "stderr_tail", "") or ""
     if tail.startswith("(could not read"):
         return False  # unknown, not evidence of a crash
