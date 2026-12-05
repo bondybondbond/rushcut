@@ -120,6 +120,7 @@ async function pressPlayPause(screen: Screen) {
 }
 
 async function startPlayback(screen: Screen, settleMs = 1500) {
+  await waitStripReady();
   await pressPlayPause(screen);
   await browser.pause(settleMs);
 }
@@ -167,6 +168,21 @@ async function stopRecorder() {
 }
 
 /** Click the strip track at fraction f of the content width (a real click event on the track). */
+async function waitStripReady() {
+  // The strip must be laid out (thumbnails loaded) before a fraction of it means anything: a click
+  // on a still-narrow strip lands at the film start. Wait until its width is large and unchanged.
+  let lastW = -1;
+  await browser.waitUntil(async () => {
+    const w = await browser.execute(() => {
+      const track = document.querySelector('[data-testid="sticky-filmstrip"] > div') as HTMLElement | null;
+      return track && track.firstElementChild ? (track.firstElementChild as HTMLElement).scrollWidth : 0;
+    });
+    const ok = w > 300 && w === lastW;
+    lastW = w;
+    return ok;
+  }, { timeout: 15_000, interval: 250, timeoutMsg: "filmstrip never laid out" });
+}
+
 async function clickFrac(f: number) {
   await browser.execute((frac: number) => {
     const track = document.querySelector('[data-testid="sticky-filmstrip"] > div') as HTMLElement;
