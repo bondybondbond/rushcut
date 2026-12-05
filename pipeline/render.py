@@ -144,18 +144,26 @@ def item_prefixes(items: "list[ClipItem]", fps_raw: str) -> "list[str | None] | 
     ]
     return chains if any(chains) else None
 
-# Progress bar stage weights (#12) — empirical buckets from render-timing-log.jsonl,
-# NOT live-derived from a single render (would overfit to one project's clip count/
-# resolution). "trim" is 20 (not negligible) because of the #96 re-encode fix; if a
-# future optimisation makes trim cheap again, retune here — it's a one-line change.
+# Progress bar stage weights (#12, retuned #294) — empirical buckets from
+# render-timing-log.jsonl, NOT live-derived from a single render (would overfit to one
+# project's clip count/resolution). They are UX approximations of each stage's share of
+# wall time, not a performance model. Since #232 "trim" is a stream copy, not the #96
+# re-encode, so it is cheap. Measured 2026-12-05, 20 clips, all proxies reused, no zoom,
+# no cards, no music: 4K trim 13 s / render 108 s / music 4 s of 139 s total and 1080p
+# 12 / 115 / 4 of 144 s (about 9% / 78-80% / 3%), which set "trim" and "render".
+# "normalise" (all proxies reused there, so the stage was skipped), "zoom" and "cards"
+# were NOT measured, so their weights are unchanged, and "audio" stays 5 because it also
+# covers loudnorm and finishing that those runs did not isolate ("normalise" only runs on a cold
+# render, where it can be a large share). Retune here if a stage's cost changes — it's
+# a one-line change.
 # "render" and "audio" are never zero-weighted: they always run (even as a fast
 # passthrough), so they always absorb the weight any skipped stage would have used.
 STAGE_WEIGHTS = {
     "normalise": 10,
-    "trim":      20,
+    "trim":       9,
     "zoom":       3,
     "cards":      2,
-    "render":    60,
+    "render":    78,
     "audio":      5,
 }
 
