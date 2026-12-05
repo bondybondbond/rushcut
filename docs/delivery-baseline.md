@@ -370,3 +370,4 @@ u = unknown.
 | D298 | #298 | tooling | 2026-12-04 | forward | 0 | 0 | 14 | 217 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D282 | #282 | tooling | 2026-12-05 | forward | 0 | 0 | unknown | unknown | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D299 | #299 #301 | product | 2026-12-05 | forward | 0 | 0 | 10 | 98 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
+| D294 | #294 | product | 2026-12-05 | forward | 0 | 0 | 27 | 620 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
