@@ -1,4 +1,5 @@
 mod db;
+mod recycle;
 #[cfg(target_os = "windows")]
 mod splash;
 
@@ -1395,15 +1396,26 @@ fn scan_folder(folder_path: String) -> Result<Vec<ClipMeta>, String> {
 }
 
 /// Delete a project and all associated clips and jobs.
-/// Also removes rendered output MP4 files from disk (best-effort; missing files are silently ignored).
+/// Exported MP4s are moved to the Windows Recycle Bin first (#274); if any move fails the
+/// DB rows are kept and an error is returned. Missing files are skipped.
 #[tauri::command]
-fn delete_project_cmd(project_id: String) -> Result<(), String> {
-    // Collect output file paths before deleting DB rows
-    let paths = get_project_output_paths(&project_id).unwrap_or_default();
-    for p in &paths {
-        let _ = std::fs::remove_file(p); // best-effort: file may already be gone
-    }
-    delete_project(&project_id).map_err(|e| format!("Failed to delete project: {}", e))
+async fn delete_project_cmd(window: tauri::WebviewWindow, project_id: String) -> Result<(), String> {
+    #[cfg(windows)]
+    let owner: isize = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+    #[cfg(not(windows))]
+    let owner: isize = { let _ = &window; 0 };
+    // Blocking shell work: keep it off the main thread so a Windows delay never freezes the UI.
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = get_project_output_paths(&project_id)
+            .map_err(|e| format!("Failed to read project exports: {}", e))?;
+        recycle::recycle_all(&paths, owner).map_err(|e| {
+            eprintln!("[delete-project] recycle failed: {e}");
+            "Couldn't move the exported video to the Recycle Bin, so the project was kept.".to_string()
+        })?;
+        delete_project(&project_id).map_err(|e| format!("Failed to delete project: {}", e))
+    })
+    .await
+    .map_err(|e| format!("Failed to delete project: {}", e))?
 }
 
 /// Called by React on first mount — closes the native splash (Batch A4).

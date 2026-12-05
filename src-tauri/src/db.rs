@@ -309,10 +309,10 @@ pub fn get_project_output_paths(project_id: &str) -> Result<Vec<String>, rusqlit
     let mut stmt = conn.prepare(
         "SELECT local_output_path FROM jobs WHERE project_id = ?1 AND local_output_path IS NOT NULL",
     )?;
+    // A row that cannot be read must abort the delete (#274), never be silently dropped.
     let paths: Vec<String> = stmt
         .query_map(params![project_id], |row| row.get(0))?
-        .filter_map(|r| r.ok())
-        .collect();
+        .collect::<Result<Vec<String>, _>>()?;
     Ok(paths)
 }
 

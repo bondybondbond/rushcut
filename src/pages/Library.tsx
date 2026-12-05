@@ -324,7 +324,7 @@ export default function Library() {
                   <div className="mx-1 mb-1 px-4 py-3 rounded-b-lg border border-t-0 border-red-400/30 bg-red-950/30 flex items-center justify-between gap-4">
                     <p className="text-xs text-[#e5e5e5]/80 leading-snug">
                       {pendingDelete.hasRenders
-                        ? <>Delete <span className="font-medium text-[#e5e5e5]">{p.name}</span>? The exported video file on disk will also be removed.</>
+                        ? <>Delete <span className="font-medium text-[#e5e5e5]">{p.name}</span>? Its exported video will be moved to the Windows Recycle Bin, where you can restore it if needed. The project and its editing information will be permanently deleted.</>
                         : <>Delete <span className="font-medium text-[#e5e5e5]">{p.name}</span>? Only the project record will be removed (no exports exist).</>
                       }
                     </p>
