@@ -874,6 +874,83 @@ fn free_disk_bytes(_dir: &str) -> Option<u64> {
     None
 }
 
+// ---- #293: free-space check before an export starts ----
+// Rates are bytes per second of FILM, from measured exports (#232/#287, 2026-11-28): scratch
+// peak 1.8 GB at 4K and 1.4 GB at 1080p for 149 s of film; finished 4K film about 2.8 GB per
+// 10 min. The 1080p output rate is not measured, so the 4K rate is used for both (it errs
+// towards a bigger estimate). The final film exists twice at the end (work copy + saved copy).
+// These are an ESTIMATE: re-measure if the encoder, QP or scratch layout changes.
+const EXPORT_SCRATCH_BPS_4K: u64 = 12_100_000;
+const EXPORT_SCRATCH_BPS_1080: u64 = 9_400_000;
+const EXPORT_OUTPUT_BPS: u64 = 4_700_000;
+const EXPORT_MARGIN_BYTES: u64 = 512 * 1024 * 1024;
+
+/// (scratch bytes, one output copy bytes) for a film of `film_s` seconds.
+fn export_space_parts(film_s: f64, is_4k: bool) -> (u64, u64) {
+    let s = film_s.max(0.0);
+    let scratch_bps = if is_4k { EXPORT_SCRATCH_BPS_4K } else { EXPORT_SCRATCH_BPS_1080 };
+    ((s * scratch_bps as f64) as u64, (s * EXPORT_OUTPUT_BPS as f64) as u64)
+}
+
+/// Drive-letter key ("C:") of a Windows path; None for UNC or relative paths.
+fn drive_key(path: &str) -> Option<String> {
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        Some(path[..2].to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+/// Plain-English refusal, or None. A volume whose free space is UNKNOWN is never refused:
+/// the export goes ahead and the unknown is logged (never read as "0 free").
+fn export_space_shortfall(
+    film_s: f64,
+    is_4k: bool,
+    scratch_dir: &str,
+    output_dir: &str,
+    free: &dyn Fn(&str) -> Option<u64>,
+) -> Option<String> {
+    let (scratch, out) = export_space_parts(film_s, is_4k);
+    // (path to measure, bytes this volume must hold). Same drive -> one summed budget.
+    let mut budgets: Vec<(String, u64, String)> = Vec::new();
+    let sk = drive_key(scratch_dir);
+    let ok = drive_key(output_dir);
+    if sk.is_some() && sk == ok {
+        budgets.push((output_dir.to_string(), scratch + 2 * out + EXPORT_MARGIN_BYTES, ok.unwrap()));
+    } else {
+        budgets.push((scratch_dir.to_string(), scratch + out + EXPORT_MARGIN_BYTES, sk.unwrap_or_default()));
+        budgets.push((output_dir.to_string(), out + EXPORT_MARGIN_BYTES, ok.unwrap_or_default()));
+    }
+    for (path, need, drive) in budgets {
+        match free(&path) {
+            Some(f) if drive.is_empty() => {
+                // No drive letter (network share, relative path): the number is not reliable
+                // (quotas, shares report volume totals), so treat it as unknown and never block.
+                eprintln!("[start_job] free space unreliable for {} ({} bytes) -- export not blocked (#293)", path, f);
+            }
+            Some(f) if f < need => {
+                let gb = 1_073_741_824u64;
+                return Some(format!(
+                    "Not enough space to export this video. It needs about {} GB free on drive {} and only {} GB is free. Free up some space, then try again.",
+                    (need + gb - 1) / gb, drive, f / gb
+                ));
+            }
+            Some(_) => {}
+            None => eprintln!("[start_job] free space unknown for {} -- export not blocked (#293)", path),
+        }
+    }
+    None
+}
+
+/// Seconds of film: the trimmed length of every included clip.
+fn film_seconds(clips: &[&Clip]) -> f64 {
+    clips.iter().map(|c| {
+        let out = c.out_ms.unwrap_or(c.duration_ms).min(c.duration_ms);
+        (out - c.in_ms.unwrap_or(0)).max(0) as f64 / 1000.0
+    }).sum()
+}
+
 /// Return the video stream height of a proxy file (0 on error).
 /// Used to detect legacy 1080p proxies that need upgrading to 2160p for 4K render reuse.
 fn proxy_height_native(path: &str) -> u32 {
@@ -1842,6 +1919,25 @@ async fn start_job(
         .collect();
     if included_clips.is_empty() {
         return Err("No clips selected for render".to_string());
+    }
+
+    // #293: refuse to start only when free space is KNOWN to be short of the estimate.
+    {
+        let is_4k = serde_json::from_str::<serde_json::Value>(&settings_json)
+            .ok()
+            .and_then(|v| v.get("output_resolution").and_then(|r| r.as_str()).map(|s| s == "4k"))
+            .unwrap_or(false);
+        // temp_dir itself (always exists); its drive is where scratch and the work copy land.
+        let scratch_dir = std::env::temp_dir();
+        if let Some(msg) = export_space_shortfall(
+            film_seconds(&included_clips),
+            is_4k,
+            &scratch_dir.to_string_lossy(),
+            &output_dir,
+            &free_disk_bytes,
+        ) {
+            return Err(msg);
+        }
     }
 
     // Detect which instance launched this render: WDIO injects a remote-debugging-port arg.
@@ -3834,6 +3930,65 @@ mod proxy_upgrade_tests {
         let tmp = std::env::temp_dir();
         let free = free_disk_bytes(tmp.to_str().unwrap());
         assert!(free.map(|f| f > 0).unwrap_or(false));
+    }
+
+    // ---- #293 export free-space check ----
+    const GIB: u64 = 1_073_741_824;
+
+    #[test]
+    fn export_check_reference_4k_film_passes_at_normal_free_space() {
+        // 150 s of 4K, same drive: about 3.4 GB needed; 15 GB free (the lowest seen) must pass.
+        let free = |_: &str| Some(15 * GIB);
+        assert!(export_space_shortfall(150.0, true, r"C:\t", r"C:\clips", &free).is_none());
+    }
+
+    #[test]
+    fn export_check_blocks_when_known_free_is_low_and_says_how_much() {
+        let free = |_: &str| Some(2 * GIB);
+        let msg = export_space_shortfall(150.0, true, r"C:\t", r"C:\clips", &free).unwrap();
+        assert!(msg.starts_with("Not enough space to export this video. It needs about "), "{msg}");
+        assert!(msg.contains("on drive C: and only 2 GB is free"), "{msg}");
+        assert!(msg.ends_with("Free up some space, then try again."), "{msg}");
+    }
+
+    #[test]
+    fn export_check_boundary_just_under_blocks_just_over_passes() {
+        let (scratch, out) = export_space_parts(600.0, true);
+        let need = scratch + 2 * out + EXPORT_MARGIN_BYTES;
+        let under = |_: &str| Some(need - 1);
+        let over = |_: &str| Some(need);
+        assert!(export_space_shortfall(600.0, true, r"C:\t", r"C:\o", &under).is_some());
+        assert!(export_space_shortfall(600.0, true, r"C:\t", r"C:\o", &over).is_none());
+    }
+
+    #[test]
+    fn export_check_unknown_free_space_never_blocks() {
+        let free = |_: &str| None;
+        assert!(export_space_shortfall(6000.0, true, r"C:\t", r"\\nas\share", &free).is_none());
+    }
+
+    #[test]
+    fn export_check_network_path_with_small_reported_free_never_blocks() {
+        // A share reports a (possibly volume-total) number and has no drive letter: not blocked.
+        let free = |p: &str| if p.starts_with(r"\\") { Some(1) } else { Some(100 * GIB) };
+        assert!(export_space_shortfall(300.0, true, r"C:\t", r"\\nas\share\films", &free).is_none());
+    }
+
+    #[test]
+    fn export_check_separate_drives_name_the_short_one() {
+        // Plenty on C:, almost nothing on D: (where the film is saved).
+        let free = |p: &str| if p.starts_with('D') { Some(GIB / 2) } else { Some(100 * GIB) };
+        let msg = export_space_shortfall(300.0, true, r"C:\t", r"D:\films", &free).unwrap();
+        assert!(msg.contains("on drive D:"), "{msg}");
+    }
+
+    #[test]
+    fn export_check_1080p_needs_less_than_4k_and_scales_with_length() {
+        let (s4, _) = export_space_parts(300.0, true);
+        let (s1, _) = export_space_parts(300.0, false);
+        assert!(s1 < s4);
+        assert!(export_space_parts(600.0, true).0 > export_space_parts(300.0, true).0);
+        assert_eq!(export_space_parts(-5.0, true), (0, 0));
     }
 
     // The swap: rename over the old proxy either replaces it whole or fails leaving BOTH files intact.

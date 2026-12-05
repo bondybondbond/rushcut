@@ -69,6 +69,25 @@ def on_analysis(data: str) -> None:
     print(f"ANALYSIS:{data}", flush=True)
 
 
+_DISK_FULL_FLOOR_BYTES = 64 * 1024 * 1024
+
+
+def is_disk_full_error(e: BaseException, out_dir, free_fn=None) -> bool:
+    """#293 backstop: did this failure come from a full disk?
+
+    True when the error text says so, errno is 28, or the output drive is left with almost
+    nothing (ffmpeg's own stderr note may itself have failed to write onto a full drive, so
+    the text alone can be empty). Never raises.
+    """
+    try:
+        if "No space left on device" in str(e) or getattr(e, "errno", None) == 28:
+            return True
+        free = (free_fn or (lambda p: shutil.disk_usage(str(p)).free))(out_dir)
+        return free < _DISK_FULL_FLOOR_BYTES
+    except Exception:
+        return False
+
+
 def cleanup_job_scratch(job_id: str, ntfs_tmp_base: str) -> None:
     """#287: remove this job's scratch on EVERY exit path (done, failed, cancelled).
 
@@ -321,7 +340,13 @@ def main() -> None:
 
         print(f"DONE:{output_wsl}", flush=True)
     except Exception as e:
-        print(f"ERROR:{e}", flush=True)
+        # #293 backstop: the disk filled mid-export. Say so plainly; no figures, because the
+        # pre-export estimate is not what failed here. The full error stays in the job log.
+        if is_disk_full_error(e, output_wsl.parent):
+            logging.error("[run.py] disk full: %s", e)
+            print("ERROR:The drive ran out of space during the export. Free up some space, then try again.", flush=True)
+        else:
+            print(f"ERROR:{e}", flush=True)
         sys.exit(1)
     finally:
         cleanup_job_scratch(job_id, ntfs_tmp_base)

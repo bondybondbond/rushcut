@@ -418,7 +418,9 @@ export default function Render() {
       setPhase("rendering");
     } catch (e) {
       removeRenderPref(`rc_render_pending_${pid}`);
-      setErrorMsg(`Failed to start export: ${e}`);
+      // #293: the free-space refusal is already a full plain sentence; do not prefix it.
+      const msg = String(e);
+      setErrorMsg(msg.startsWith("Not enough space to export") ? msg : `Failed to start export: ${e}`);
       setPhase("error");
     }
   }
