@@ -74,6 +74,10 @@ const PREVIEW_DURATION_MS = 30_000;
 // line is prefixed `sound ` so a combined trace is disambiguable from the
 // Trimmer film-mode lines. Low-frequency user-driven boundaries only -- never
 // per-rVFC-frame / per-timeupdate.
+// #278: longest a seek handover may wait for the clicked clip to present a frame before it is
+// treated as a failed load (skipped), so playback can never stay frozen.
+const SEEK_HANDOVER_TIMEOUT_MS = 6000;
+
 function diagLog(line: string) {
   invoke("diag_log_cmd", { line: `sound ${line}` }).catch(() => {});
 }
@@ -854,8 +858,19 @@ export default function Sound() {
 
     if (playingAtSeek) {
       newV.volume = 0;
-      seekPendingRef.current = { targetFilmMs, idx, slot: targetSlot, gen: 0, reload: load };
+      const pendObj = { targetFilmMs, idx, slot: targetSlot, gen: 0, reload: load };
+      seekPendingRef.current = pendObj;
       oldV?.pause();
+      // Bounded handover: a target that neither errors nor presents a frame must not freeze playback.
+      const watchdog = () => {
+        if (seekPendingRef.current !== pendObj) return;
+        // Paused on purpose while the load is pending: nothing is frozen, keep waiting for the resume.
+        if (!filmPlayingRef.current) { window.setTimeout(watchdog, SEEK_HANDOVER_TIMEOUT_MS); return; }
+        console.warn("[sound] seek target did not present a frame in time, skipping clip", filmClip.id);
+        newV.dataset.usingSource = "1";
+        handleSlotError(targetSlot);
+      };
+      window.setTimeout(watchdog, SEEK_HANDOVER_TIMEOUT_MS);
     }
     load(convertFileSrc(filmClip.proxy_path ?? filmClip.local_path));
   }

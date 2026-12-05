@@ -574,6 +574,25 @@ describe("#278 seek during playback (film timeline)", () => {
     });
   }
 
+  it("Trim Film: leaving Film mode right after a seek click leaves no film slot muted (review finding)", async () => {
+    await openScreen(project!.id, "trimmer");
+    await startPlayback("trimmer", 1500);
+    await clickFrac(0.5);
+    // leave Film mode while the clicked clip is still loading, then come back
+    await (await $('[data-testid="trim-viewmode-clip"]')).click();
+    await browser.pause(600);
+    await (await $('[data-testid="trim-viewmode-film"]')).click();
+    await browser.pause(1500);
+    const stuck = await browser.execute(() =>
+      Array.from(document.querySelectorAll("video")).filter((v) => (v as HTMLVideoElement).dataset.clipId && (v as HTMLVideoElement).muted).length);
+    expect(stuck).toBe(0);
+    await startPlayback("trimmer", 1500);
+    const muted = await browser.execute(() =>
+      Array.from(document.querySelectorAll("video")).filter((v) => !(v as HTMLVideoElement).paused && (v as HTMLVideoElement).muted).length);
+    expect(muted).toBe(0);
+    try { await pressPlayPause("trimmer"); } catch { /* ignore */ }
+  });
+
   for (const screen of ["sound", "trimmer"] as Screen[]) {
     it(`${screen === "sound" ? "Sound Master" : "Trim Film"}: a clicked clip that cannot load ends the seek (5d)`, async () => {
       if (!broken) throw new Error("broken project was not seeded");

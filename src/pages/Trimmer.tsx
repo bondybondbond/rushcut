@@ -36,6 +36,10 @@ import { projectCache } from "@/utils/projectCache";
 // before an OS-level GPU TDR freeze survive on disk. Low-frequency, user-driven
 // events only (never per-rVFC-frame). Diagnostic signature of a compositor/TDR
 // stall: a "gate-start" line with no matching "gate-ok"/"gate-cap" after it.
+// #278: longest a seek handover may wait for the clicked clip to present a frame before it is
+// treated as a failed load (skipped), so playback can never stay frozen.
+const SEEK_HANDOVER_TIMEOUT_MS = 6000;
+
 function diagLog(line: string) {
   invoke("diag_log_cmd", { line }).catch(() => {});
 }
@@ -1203,8 +1207,19 @@ export default function Trimmer() {
 
     if (duringPlay) {
       newV.muted = true; // the incoming clip stays silent until it is revealed
-      seekPendingRef.current = { targetFilmMs: pendingFilmMs, idx, slot: targetSlot, gen: 0, reload: load };
+      const pendObj = { targetFilmMs: pendingFilmMs, idx, slot: targetSlot, gen: 0, reload: load };
+      seekPendingRef.current = pendObj;
       oldV?.pause();
+      // Bounded handover: a target that neither errors nor presents a frame must not freeze playback.
+      const watchdog = () => {
+        if (seekPendingRef.current !== pendObj) return;
+        // Paused on purpose while the load is pending: nothing is frozen, keep waiting for the resume.
+        if (!isPlayingRef.current) { window.setTimeout(watchdog, SEEK_HANDOVER_TIMEOUT_MS); return; }
+        console.warn("[film] seek target did not present a frame in time, skipping clip", filmClip.id);
+        newV.dataset.usingSource = "1";
+        handleFilmSlotError(targetSlot);
+      };
+      window.setTimeout(watchdog, SEEK_HANDOVER_TIMEOUT_MS);
     }
     load(convertFileSrc(filmClip.proxy_path ?? filmClip.local_path));
   }
@@ -1661,6 +1676,18 @@ export default function Trimmer() {
    * accumulates per-clip render widths (trimmed - xfade, last clip keeps full length).
    * The within-clip offset still maps 1:1 to playback time, so seekToMs = in_ms + offset.
    */
+  /** #278: abandon a pending seek: drop its load (generation bump), stop the incoming element, and
+   *  forget which clip it holds / unmute it, so a later promotion cold-loads it instead of playing it as is. */
+  function dropPendingSeek() {
+    const prevPending = seekPendingRef.current;
+    if (!prevPending) return;
+    slotGenRef.current[prevPending.slot]++;
+    const prevV = getFilmVideo(prevPending.slot);
+    prevV?.pause();
+    if (prevV) { delete prevV.dataset.clipId; prevV.muted = false; }
+    seekPendingRef.current = null;
+  }
+
   function seekFilmTo(filmMs: number, forcePlay = false) {
     diagLog(`film-seek filmMs=${filmMs} playing=${isPlaying}`);
     // #150: forcePlay lets a caller (the end-of-film restart-from-beginning fix in
@@ -1674,16 +1701,7 @@ export default function Trimmer() {
     cancelPreviewFades(); // #197: a seek ends any running crossfade and re-arms the end-of-clip advance
     // #278: a newer seek supersedes a pending one: drop its load (generation bump) and stop the
     // incoming element it was loading.
-    const prevPending = seekPendingRef.current;
-    if (prevPending) {
-      slotGenRef.current[prevPending.slot]++;
-      const prevV = getFilmVideo(prevPending.slot);
-      prevV?.pause();
-      // The abandoned load leaves that element holding the wrong clip/offset (and muted): forget
-      // which clip it holds so a later promotion cold-loads it instead of playing it as is.
-      if (prevV) { delete prevV.dataset.clipId; prevV.muted = false; }
-      seekPendingRef.current = null;
-    }
+    dropPendingSeek();
     anchorSeqClock(filmMs);
     resetFilmPlaybackRate();
     const clips_ = inFilmRef.current;
@@ -1983,7 +2001,9 @@ export default function Trimmer() {
   // Enter/exit film mode
   useEffect(() => {
     filmModeRef.current = viewMode === "film";
-    seekPendingRef.current = null; // #278: leaving (or entering) film mode drops any pending seek
+    // #278: leaving (or entering) film mode drops any pending seek; the incoming slot was muted at
+    // the click, so release it and forget its clip or a later promotion would play it silent.
+    dropPendingSeek();
     cancelPreviewFades(); // #197
     if (viewMode === "film") {
       // Leaving clip mode: pause + hide the clip slots (clip mode is no longer active, so
