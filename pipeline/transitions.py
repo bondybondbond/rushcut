@@ -19,7 +19,6 @@ Key constraints (from CLAUDE.md + plan fixes):
           1.5s late at every cut after the first, accumulating each xfade_dur.)
 - M2 additions:
   - "wipe" -> transition=wipeleft  (horizontal wipe left)
-  - "zoom" -> transition=fade      (renders as a crossfade; zoomin was unusable, #299)
   - shuffle_between=True: draw a random xfade type per cut (seed from the render
     cache's stable signature, not job_id, so identical clip-set+settings reproduce
     the same shuffle order across renders and can hit the render cache -- #83)
@@ -41,11 +40,10 @@ _TRANSITION_MAP = {
     "dip_to_black": "fadeblack",
     "wipe":       "wipeleft",
     "wipe_down":  "wipedown",
-    # TODO: FFmpeg "zoomin" xfade zooms all the way into a narrow pixel band — unusable.
-    # Fallback to "fade" until a proper gentle zoom is implemented via zoompan filter chain.
-    "zoom":       "fade",
     "band_wipe":  "hrslice",
 }
+# #299: "zoom" REMOVED (it rendered as "fade", identical to crossfade). Saved ones read as crossfade;
+# an unknown name here falls back to "fade". A real zoom transition is wishlist only.
 # #286: "barn_door" (squeezev) REMOVED (owner 2026-11-22). The app reads a saved one as crossfade;
 # an unknown name here falls back to "fade" too. Do not re-add without a new product decision.
 
@@ -65,8 +63,7 @@ _TRANSITION_MAP = {
 # real footage; user preferred plain Crossfade. No longer in _TRANSITION_MAP -- do not re-add
 # without a new product decision.
 # Note: "zoomin" excluded -- FFmpeg zoomin zooms to a pixel band; too extreme. Re-add when fixed.
-# SYNC: keep in sync with SHUFFLE_POOL in src/pages/Arrange.tsx (different names; its "zoom" is
-# "fade" here, #299). Guard: pipeline/_test_transition_list.py. A pool change needs a
+# SYNC: keep in sync with SHUFFLE_POOL in src/pages/Arrange.tsx (different names). Guard: pipeline/_test_transition_list.py. A pool change needs a
 # render_cache._CACHE_VER bump: the cache signature does not hold the pool.
 # A new member must also pass pipeline/_test_win_ffmpeg_transitions.py (#282): the 4K encode
 # runs on the Windows ffmpeg.exe, and its xfade=squeezev crashed it (0xC0000005).
@@ -658,7 +655,7 @@ def build_filter_complex(
         clip_paths:          Ordered list of clip Paths (used only for count).
         durations:           Duration in seconds for each clip (MUST be post-trim durations).
         audio_flags:         Whether each clip has audio (all True after inject_silence_where_needed).
-        transition:          "crossfade" | "dip_to_black" | "wipe" | "zoom" | "none"
+        transition:          "crossfade" | "dip_to_black" | "wipe" | "none"
         mode:                "draft" (360p) | "final" (1080p)
         cuts:                Per-cut lengths from resolve_cuts() (#284).
         shuffle_between:     If True, pick a random transition per cut from _SHUFFLE_POOL.

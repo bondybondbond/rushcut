@@ -391,7 +391,7 @@ When a secondary chip group only applies in certain states (e.g. volume only whe
 
 Left-rail card button (`rc-trans-card`) with a small **static** illustration on the left and a label. Used on the Transitions tab of the Arrange screen. Two representations, mirroring DaVinci Resolve (user call, #192 follow-up):
 
-- **Rail miniature — STATIC.** Never animates. Frozen at 40% of the transition timeline (a mid-transition still) via `animation-delay: calc(var(--rc-trans-dur) * -0.4)` on `.rc-trans-card .rc-trans-preview-a/-b` while `animation-play-state` stays `paused`. Gives an at-a-glance hint of the mechanic (wipe → a two-tone split; dip → a pure-black frame; zoom → an enlarged B; etc.).
+- **Rail miniature — STATIC.** Never animates. Frozen at 40% of the transition timeline (a mid-transition still) via `animation-delay: calc(var(--rc-trans-dur) * -0.4)` on `.rc-trans-card .rc-trans-preview-a/-b` while `animation-play-state` stays `paused`. Gives an at-a-glance hint of the mechanic (wipe → a two-tone split; dip → a pure-black frame; etc.).
 - **Centre preview — the ONLY animated representation.** Runs a `var(--rc-trans-dur)` (`2.4s`) loop, and only when a real (non-`none`) transition or Shuffle is selected (`.rc-trans-centre-preview--running` on the wrapper). Under **Shuffle** it cycles the centre preview through `SHUFFLE_POOL` one member per loop (a `setInterval` at `2400ms`, kept in sync with `--rc-trans-dur`) so it reads as "a variety", not one fixed effect.
 
 Both use **abstract high-contrast A/B panels, never the user's real thumbnails** — two similar dark clip frames made every wipe/fade read as a hairline seam or an opacity pulse. Each `absolute inset-0` layer:
@@ -405,14 +405,13 @@ Both use **abstract high-contrast A/B panels, never the user's real thumbnails**
 
 **Keyframe timing model** (`src/globals.css`, redesigned #192):
 
-- `rc-trans-{type}-a` / `rc-trans-{type}-b` — type is `none`, `cf`, `dip`, `wipe`, `wipd` (wipe-down), `zoom`, `band` (band wipe)
-- One shared skeleton for all 6 animated pairs, **`var(--rc-trans-dur)` (`2.4s`) `infinite`**:
+- `rc-trans-{type}-a` / `rc-trans-{type}-b` — type is `none`, `cf`, `dip`, `wipe`, `wipd` (wipe-down), `band` (band wipe)
+- One shared skeleton for all 5 animated pairs, **`var(--rc-trans-dur)` (`2.4s`) `infinite`**:
   - `0%..15%` hold clip A · `15%..60%` transition A→B · `60%..90%` hold clip B fully arrived · `90%..100%` instant B→A hard reset
-  - Per-effect easing is set **inside each `@keyframes`** on the `15%` stop (governs the `15→60` segment): fades → `ease-in-out`; wipe / wipe-down / zoom → `ease-out`; band → `steps(3, end)`. `none` uses `steps(1, end)` throughout.
+  - Per-effect easing is set **inside each `@keyframes`** on the `15%` stop (governs the `15→60` segment): fades → `ease-in-out`; wipe / wipe-down → `ease-out`; band → `steps(3, end)`. `none` uses `steps(1, end)` throughout.
   - The `90%` stop carries `animation-timing-function: steps(1, end)` → the `90→100` reset is a hard cut, **not** a visible reverse of the transition. Every keyframe's `100%` value is byte-identical to its `0%` value so the infinite loop seam never flashes.
 - **Direction matches the real FFmpeg xfade** in `pipeline/transitions.py` `_TRANSITION_MAP`: `wipe`→`wipeleft` (boundary sweeps right→left, B revealed from the right edge), `wipe_down`→`wipedown` (top→bottom), `band_wipe`→`hrslice` (stepped left→right).
 - Panel colours: A = `#1f4a63` (teal-blue), B = `#63304a` (plum), container bg = `#000000`.
-- Zoom scale delta: `1` ↔ `1.6` (bumped from `1.35` in #192 so the punch-in reads at ~40px).
 
 ### Zoom controls (Arrange Zoom tab)
 
@@ -467,7 +466,7 @@ Horizontal card-chip rows rendered below the main between-clips block (separate 
 
 - Heading `text-base font-medium text-[#e5e5e5]` + `text-sm text-[#a3a3a3]` description
 - 6-card horizontal flex (same 5 types + Surprise button): `flex flex-wrap gap-2`
-- Surprise button: resolves immediately on click — draws a random concrete value from `[crossfade, dip_to_black, wipe, zoom]` and stores it; never stores the string `"shuffle"` in config
+- Surprise button: resolves immediately on click — draws a random concrete value from `[crossfade, dip_to_black, wipe, wipe_down, band_wipe]` and stores it; never stores the string `"shuffle"` in config
 - `data-testid="chip-opening-{value}"` / `data-testid="chip-closing-{value}"` for E2E
 - Default: both `"none"` (None card selected/blue)
 
@@ -475,7 +474,7 @@ Horizontal card-chip rows rendered below the main between-clips block (separate 
 
 `rc_transition_${projectId}` in sessionStorage stores JSON: `{ between, opening, closing, shuffleBetween }`.
 A compat reader `readTransitionConfig(projectId)` handles the old plain-string format (pre-M2) and returns the struct.
-The pipeline never receives `"shuffle"` — `shuffleBetween: true` causes `transitions.py` to draw a random per-cut xfade name from `["fade","fadeblack","wipeleft","zoomin"]`.
+The pipeline never receives `"shuffle"` — `shuffleBetween: true` causes `transitions.py` to draw a random per-cut xfade name from `["fade","fadeblack","wipeleft","wipedown","hrslice"]`.
 
 ### Source selector pattern (Sound screen — three top-level sources)
 

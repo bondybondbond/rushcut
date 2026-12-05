@@ -11,7 +11,6 @@ const TRANSITION_LABELS: Record<string, string> = {
   dip_to_black: "Dip to black",
   wipe: "Wipe",
   wipe_down: "Wipe down",
-  zoom: "Zoom",
   band_wipe: "Band wipe",
   shuffle: "Shuffle",
 };

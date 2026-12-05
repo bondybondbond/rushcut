@@ -296,7 +296,7 @@ describe("Arrange screen", () => {
 
   // ── Transitions tab ───────────────────────────────────────────────────────
 
-  it("clicking Transitions tab shows all 8 between-clips cards (7 types + Shuffle)", async () => {
+  it("clicking Transitions tab shows all 7 between-clips cards (6 types + Shuffle)", async () => {
     if (!projectId) return;
     const transitionsTab = await $('[data-testid="arrange-tab-transitions"]');
     await transitionsTab.waitForExist({ timeout: 5_000 });
@@ -305,15 +305,15 @@ describe("Arrange screen", () => {
 
     for (const val of [
       "none", "crossfade", "dip_to_black", "wipe", "wipe_down",
-      "zoom", "band_wipe", "shuffle",
+      "band_wipe", "shuffle",
     ]) {
       const chip = await $(`[data-testid="chip-transition-${val}"]`);
       await chip.waitForExist({ timeout: 5_000 });
       expect(await chip.isDisplayed()).toBe(true);
     }
-    // #286: Barn door was removed, and nothing else was added to the list.
+    // #286/#299: Barn door and Zoom were removed, and nothing else was added to the list.
     expect(await browser.execute(() =>
-      document.querySelectorAll('[data-testid^="chip-transition-"]').length)).toBe(8);
+      document.querySelectorAll('[data-testid^="chip-transition-"]').length)).toBe(7);
   });
 
   it("'None' between-clips card is active by default (blue border)", async () => {
@@ -445,7 +445,7 @@ describe("Arrange screen", () => {
 
     // Real→real swap: the exact case that used to leave the preview stuck because the inline
     // `animation` shorthand reset animation-play-state. New preview must run AND progress.
-    await (await $('[data-testid="chip-transition-zoom"]')).click();
+    await (await $('[data-testid="chip-transition-dip_to_black"]')).click();
     await browser.pause(300);
 
     const zoom = await browser.execute(() => {
@@ -453,21 +453,21 @@ describe("Arrange screen", () => {
       if (!el) return { found: false };
       const cs = getComputedStyle(el);
       const anim = el.getAnimations().find(
-        (a) => (a as any).animationName === "rc-trans-zoom-b",
+        (a) => (a as any).animationName === "rc-trans-dip-b",
       ) as Animation | undefined;
       if (!anim) return { found: true, hasAnim: false, animationName: cs.animationName };
       const durMs = parseFloat(cs.animationDuration) * 1000 || 2000;
       anim.pause();
       anim.currentTime = durMs * 0.2;
-      const early = getComputedStyle(el).transform;
+      const early = getComputedStyle(el).opacity;
       anim.currentTime = durMs * 0.7;
-      const late = getComputedStyle(el).transform;
+      const late = getComputedStyle(el).opacity;
       return { found: true, hasAnim: true, animationName: cs.animationName, playState: cs.animationPlayState, early, late };
     });
 
     expect(zoom.found).toBe(true);
     expect(zoom.hasAnim).toBe(true);
-    expect(zoom.animationName).toContain("rc-trans-zoom-b");
+    expect(zoom.animationName).toContain("rc-trans-dip-b");
     expect(zoom.playState).toBe("running");
     expect(zoom.early).not.toBe(zoom.late); // progressing after the swap, not stuck
 
@@ -503,5 +503,33 @@ describe("Arrange screen", () => {
     expect((await effects.getText()).toLowerCase()).not.toContain("barn");
     ensureScreenshotsDir();
     await browser.saveScreenshot(path.join(SCREENSHOTS, "arrange-D-retired-barn-door.png"));
+  });
+
+  it("#299 a project saved with Zoom opens with Crossfade selected", async () => {
+    if (!projectId) return;
+    await seedRenderPrefs(projectId, {
+      transition: { between: "zoom", opening: "none", closing: "none", shuffleBetween: false },
+    });
+
+    // Remount Arrange (it reads the saved choice on mount): leave the route, then return.
+    for (const screen of ["trimmer", "arrange"]) {
+      await browser.execute((path: string) => {
+        (window as any).history.pushState({}, "", path);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }, `/${screen}/${projectId}`);
+      await browser.pause(1000);
+    }
+    const transitionsTab = await $('[data-testid="arrange-tab-transitions"]');
+    await transitionsTab.waitForExist({ timeout: 5_000 });
+    await transitionsTab.click();
+    await browser.pause(300);
+
+    const crossfadeChip = await $('[data-testid="chip-transition-crossfade"]');
+    expect(await crossfadeChip.getAttribute("class")).toContain("99B3FF");
+    const effects = await $('[data-testid="chosen-effects"]');
+    expect((await effects.getText()).toLowerCase()).toContain("crossfade");
+    expect((await effects.getText()).toLowerCase()).not.toContain("zoom");
+    ensureScreenshotsDir();
+    await browser.saveScreenshot(path.join(SCREENSHOTS, "arrange-E-retired-zoom.png"));
   });
 });

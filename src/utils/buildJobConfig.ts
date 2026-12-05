@@ -4,10 +4,10 @@ import { projectCache } from "@/utils/projectCache";
 
 export const VALID_MOODS = ["none", "cinematic", "upbeat", "chill", "electronic", "custom"] as const;
 export const VALID_VOLUMES = ["subtle", "balanced", "prominent"] as const;
-export const VALID_TRANSITIONS = ["none", "crossfade", "dip_to_black", "wipe", "wipe_down", "zoom", "band_wipe"] as const;
+export const VALID_TRANSITIONS = ["none", "crossfade", "dip_to_black", "wipe", "wipe_down", "band_wipe"] as const;
 /** Removed transitions that saved projects may still name, and what they read as now.
- *  #286 (owner 2026-11-30): Barn door -> Crossfade. */
-const RETIRED_TRANSITIONS: Record<string, TransitionValue> = { barn_door: "crossfade" };
+ *  #286 (owner 2026-11-30): Barn door -> Crossfade. #299: Zoom -> Crossfade (it already exported as one). */
+const RETIRED_TRANSITIONS: Record<string, TransitionValue> = { barn_door: "crossfade", zoom: "crossfade" };
 export const VALID_FADE_OUTS = ["none", "2s", "5s"] as const;
 
 /** Shape stored in rc_transition_${projectId} since M2. Pre-M2 stored a plain string. */

@@ -31,6 +31,11 @@ function read(stored: string) {
 const json = (between: string, opening = "none", closing = "none") =>
   JSON.stringify({ between, opening, closing, shuffleBetween: false });
 
+check("zoom is not selectable", !(VALID_TRANSITIONS as readonly string[]).includes("zoom"));
+check("saved between=zoom reads as crossfade (#299)", read(json("zoom")).tc.between === "crossfade");
+check("saved opening/closing zoom read as crossfade (#299)",
+  (t => t.opening === "crossfade" && t.closing === "crossfade")(read(json("none", "zoom", "zoom")).tc));
+check("legacy plain string zoom reads as crossfade (#299)", read("zoom").tc.between === "crossfade");
 check("barn_door is not selectable", !(VALID_TRANSITIONS as readonly string[]).includes("barn_door"));
 
 const between = read(json("barn_door"));

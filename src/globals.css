@@ -161,20 +161,6 @@
   100%     { clip-path: inset(0 0 0 100%); }
 }
 
-/* Zoom — B punches in from 1.6x, A pushes out to 1.6x + fades, hold, hard reset. */
-@keyframes rc-trans-zoom-a {
-  0%, 15%  { transform: scale(1);   opacity: 1; animation-timing-function: ease-out; }
-  60%, 90% { transform: scale(1.6); opacity: 0; }
-  90%      { transform: scale(1.6); opacity: 0; animation-timing-function: steps(1, end); }
-  100%     { transform: scale(1);   opacity: 1; }
-}
-@keyframes rc-trans-zoom-b {
-  0%, 15%  { transform: scale(1.6); opacity: 0; animation-timing-function: ease-out; }
-  60%, 90% { transform: scale(1);   opacity: 1; }
-  90%      { transform: scale(1);   opacity: 1; animation-timing-function: steps(1, end); }
-  100%     { transform: scale(1.6); opacity: 0; }
-}
-
 /* Ken Burns preview gradual zoom is driven by the Web Animations API in
    Arrange.tsx (U3d) — literal scale endpoints, compositor-accelerated. The old
    @keyframes rc-kenburns (which read var(--kb-*) and could not be composited in

@@ -38,13 +38,15 @@ valid = ts_list("src/utils/buildJobConfig.ts", "VALID_TRANSITIONS")
 app_pool = ts_list("src/pages/Arrange.tsx", "SHUFFLE_POOL")
 
 EXPECTED = {"crossfade": "fade", "dip_to_black": "fadeblack", "wipe": "wipeleft",
-            "wipe_down": "wipedown", "zoom": "fade", "band_wipe": "hrslice"}
-check("pipeline map is the old map without barn_door", _TRANSITION_MAP == EXPECTED, _TRANSITION_MAP)
+            "wipe_down": "wipedown", "band_wipe": "hrslice"}
+check("pipeline map is the map without barn_door or zoom", _TRANSITION_MAP == EXPECTED, _TRANSITION_MAP)
 check("export shuffle pool is the old pool without squeezev",
       _SHUFFLE_POOL == ["fade", "fadeblack", "wipeleft", "wipedown", "hrslice"], _SHUFFLE_POOL)
 check("app list = none + pipeline map", sorted(valid) == sorted(["none", *_TRANSITION_MAP]), valid)
 check("app shuffle pool, mapped, equals the export pool",
       {_TRANSITION_MAP.get(v) for v in app_pool} == set(_SHUFFLE_POOL), app_pool)
+check("a zoom job renders as crossfade (#299)",
+      resolve_cut_names(5, "zoom", False, "s") == ["fade"] * 4)
 check("a barn_door job renders as crossfade",
       resolve_cut_names(5, "barn_door", False, "s") == ["fade"] * 4)
 for name, xfade in EXPECTED.items():
