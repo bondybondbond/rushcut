@@ -1397,7 +1397,7 @@ export default function Arrange() {
         {/* ── Transitions tab ─────────────────────────────────────── */}
         {tab === "transitions" && (
           <div className="flex-1 overflow-y-auto">
-            <div className="max-w-3xl mx-auto px-6 py-10 space-y-8">
+            <div className="max-w-5xl mx-auto px-6 py-6 space-y-6">
               <div>
                 <h1 className="text-3xl font-semibold text-[#FF8A65]">Transitions</h1>
                 <p className="text-base text-[#a3a3a3] mt-1">
@@ -1405,6 +1405,10 @@ export default function Arrange() {
                 </p>
               </div>
 
+              {/* Primary + side layout (DESIGN.md "Screen body layouts"): the main
+                  decision takes ~2/3, the film start/end controls stack in the last 1/3. */}
+              <div className="flex gap-6 items-start">
+              <div className="flex-[2] min-w-0">
               {/* ── Between clips — left rail + centre preview ─────── */}
               {(() => {
                 // The value shown in the centre preview: when shuffle is on, cycle
@@ -1500,7 +1504,9 @@ export default function Arrange() {
                   </div>
                 );
               })()}
+              </div>
 
+              <aside className="flex-1 min-w-0 space-y-6">
               {/* ── Opening transition ───────────────────────────── */}
               <div className="border border-white/15 rounded-lg p-6">
                 <p className="text-xl font-medium text-[#e5e5e5] mb-1">Film opening</p>
@@ -1545,6 +1551,8 @@ export default function Arrange() {
                     </button>
                   ))}
                 </div>
+              </div>
+              </aside>
               </div>
 
               <p className="text-sm text-[#a3a3a3]">

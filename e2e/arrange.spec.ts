@@ -316,6 +316,39 @@ describe("Arrange screen", () => {
       document.querySelectorAll('[data-testid^="chip-transition-"]').length)).toBe(7);
   });
 
+  // #283: Film opening / Film closing must be visible at first glance (no scrolling),
+  // beside the Between clips block rather than below it.
+  it("Film opening and Film closing are visible without scrolling, beside Between clips (#283)", async () => {
+    if (!projectId) return;
+    ensureScreenshotsDir();
+    const r = await browser.execute(() => {
+      const box = (id: string) => {
+        const el = document.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+        if (!el) return null;
+        const b = el.getBoundingClientRect();
+        return { top: b.top, bottom: b.bottom, left: b.left, right: b.right };
+      };
+      return {
+        vh: window.innerHeight, vw: window.innerWidth,
+        open: box("chip-opening-dip_to_black"), close: box("chip-closing-dip_to_black"),
+        between: box("chip-transition-crossfade"),
+      };
+    });
+    await browser.saveScreenshot(path.join(SCREENSHOTS, "arrange-283-transitions-layout.png"));
+    // The check is only meaningful at the normal window size (tauri.conf.json: 1280x800).
+    expect(r.vh).toBeLessThanOrEqual(800);
+    expect(r.vw).toBeLessThanOrEqual(1280);
+    expect(r.open).not.toBeNull();
+    expect(r.close).not.toBeNull();
+    expect(r.between).not.toBeNull();
+    // Both dip-to-black chips fully inside the viewport (the bottom tab bar is h-12 = 48px).
+    expect(r.open!.bottom).toBeLessThanOrEqual(r.vh - 48);
+    expect(r.close!.bottom).toBeLessThanOrEqual(r.vh - 48);
+    // Side column: to the right of the Between clips rail, not stacked below it.
+    expect(r.open!.left).toBeGreaterThan(r.between!.right);
+    expect(r.close!.left).toBeGreaterThan(r.between!.right);
+  });
+
   it("'None' between-clips card is active by default (blue border)", async () => {
     if (!projectId) return;
     const noneChip = await $('[data-testid="chip-transition-none"]');

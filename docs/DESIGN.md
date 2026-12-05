@@ -450,6 +450,28 @@ then nulls the ref so the `fill:"both"` end-state is cleared before React's inli
 `transform` takes over. Duration is trimmed-duration × speed-fraction (matches the
 render); `transformOrigin` carries the focal point.
 
+### Screen body layouts (#283) -- pick a template, do not invent a layout
+
+Every editor screen and every sub-menu tab body uses ONE of these templates. They exist so a new section never creates a one-off layout. If none fits, stop and ask the owner (`[HUMAN TASTE NEEDED]`, 2-3 options) and add the agreed template here in the same change.
+
+| Template | Use when | Skeleton | Used by |
+| --- | --- | --- | --- |
+| **A. Single column** | a few independent settings, read top to bottom | `max-w-2xl mx-auto px-6 py-10 space-y-8` | Music (Sound), Render |
+| **B. Primary + side** | one main decision plus a few small related controls | `max-w-5xl mx-auto px-6 py-6 space-y-6`, then `flex gap-6 items-start`: primary `flex-[2] min-w-0`, side `aside flex-1 min-w-0 space-y-6` | Transitions (#283) |
+| **C. Rail + preview + action column** | a list of things to pick or edit, with a big preview | `flex gap-6 max-w-5xl mx-auto items-start`: `aside w-40` + `flex-1` + optional `aside w-48` | Cards |
+| **D. Clip editor** | per-clip controls driven by the film strip | left clip rail `w-40`, centre preview, right `aside w-56` (borders `border-white/10`) | Zoom, Sound clip tab |
+
+Rules that apply to every template:
+
+- **Content widths are `max-w-2xl` (A) and `max-w-5xl` (B, C). No other width on an editor body.** (Upload/Library keep their own page widths.)
+- **Section card:** `border border-white/15 rounded-lg p-6`; title `text-xl font-medium text-[#e5e5e5]`; helper line `text-sm text-[#a3a3a3]` (`mb-4` before the controls); inner groups `space-y-4`. Every sub-menu section uses this card, never a bare heading or a different border.
+- **Primary first, secondary beside it.** The main decision sits top/left and gets about two thirds of the width; secondary controls go in the side column. A control the user must find ("Film opening", "Film closing") never sits below the fold when there is empty width next to it.
+- **No hidden-by-scroll controls at the normal window (about 1280x800).** Every section of a sub-menu is at least partly visible without scrolling; check it with a screenshot (see `e2e/arrange.spec.ts` "#283" for the viewport assertion).
+- **Chips and cards inside a section follow "Configure Panel Chips"** (min `text-sm`, active `border-[#99B3FF]`). Option rows use `flex gap-2` (`flex-wrap` only when the count can grow).
+- **Sub-menu tabs stay in the top tab row** (Zoom / Transitions / Cards / Sound); a new sub-menu is a new tab, not a collapsible section or a modal.
+- **Narrower than the normal window** (below about 1000px content width): not specified yet. Add a rule here when the minimum window size is set; until then do not add responsive variants per screen.
+- Changing a screen to a different template is a front-facing change: owner picks from up to 3 prototypes first (#283 is the model).
+
 ### Left-rail + centre-preview layout (Batch M2 — Transitions tab)
 
 For transition pickers with 5+ options, use a left rail + centre preview split rather than a horizontal chip row (chip rows don't scale past 5 with full card-chips).
@@ -460,15 +482,15 @@ For transition pickers with 5+ options, use a left rail + centre preview split r
 - Rail cards use `w-full` (stretch to aside width); preview area `h-40 max-w-md`
 - The "Surprise me" card is the 6th card in the rail with a `<Shuffle size={14}>` icon inline with the label
 
-### Opening/closing cut pickers (Batch M2)
+### Opening/closing cut pickers (Batch M2, moved to the side column in #283)
 
-Horizontal card-chip rows rendered below the main between-clips block (separate bordered `<section>` each). Each section:
+Two section cards (`Film opening`, `Film closing`) stacked in the **side column** of the Transitions body (template B, "Screen body layouts"), beside the Between clips card, never below it. Each section:
 
-- Heading `text-base font-medium text-[#e5e5e5]` + `text-sm text-[#a3a3a3]` description
-- 6-card horizontal flex (same 5 types + Surprise button): `flex flex-wrap gap-2`
-- Surprise button: resolves immediately on click — draws a random concrete value from `[crossfade, dip_to_black, wipe, wipe_down, band_wipe]` and stores it; never stores the string `"shuffle"` in config
+- Section card pattern from "Screen body layouts" (title `text-xl font-medium`, description `text-sm text-[#a3a3a3]`)
+- One chip row, `flex gap-2`: `None` and `Dip to black` (nothing else is offered; do not add options without the owner)
 - `data-testid="chip-opening-{value}"` / `data-testid="chip-closing-{value}"` for E2E
-- Default: both `"none"` (None card selected/blue)
+- Default: both `"none"` (None chip selected/blue)
+- Acceptance check: `e2e/arrange.spec.ts` "#283" asserts both are inside the viewport and to the right of the Between clips rail
 
 ### TransitionConfig storage shape (Batch M2)
 
@@ -848,8 +870,8 @@ The timeline row ALWAYS has `w-52 left gutter + filmstrip + w-48 effects`, regar
 | Screen  | leftPanel          | children layout                                             | timelineHud                       |
 | ------- | ------------------ | ----------------------------------------------------------- | --------------------------------- |
 | Trim    | MediaPantry (w-52) | `flex h-full`: video+TrimBar (`flex-1`) + controls (`w-48`) | StickyFilmStrip                   |
-| Arrange | —                  | centered chip picker                                        | StickyFilmStrip                   |
-| Sound   | —                  | source selector                                             | StickyFilmStrip                   |
+| Arrange | —                  | tab bodies use a template from "Screen body layouts"       | StickyFilmStrip                   |
+| Sound   | —                  | source selector (template A)                                | StickyFilmStrip                   |
 | Export  | —                  | ready/rendering/done phases                                 | — (no timeline, no ChosenEffects) |
 
 ### Video container responsive sizing (Trimmer)
