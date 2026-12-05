@@ -263,7 +263,7 @@ def main() -> None:
 
     try:
         sys.path.insert(0, str(Path(__file__).parent.parent))
-        from pipeline.render import run_pipeline, _resolve_render_work_dir
+        from pipeline.render import run_pipeline, _resolve_render_work_dir, AMF_FALLBACK_BATCHES
 
         tmp_output = run_pipeline(job, clips, clip_paths, on_progress=on_progress, on_stage=on_stage, on_analysis=on_analysis)
 
@@ -306,6 +306,9 @@ def main() -> None:
                     "t_total_s":       float(_a.get("total_s", 0)),
                     "output_mb":       round(output_mb, 1),
                     "encoder":         _a.get("encoder", "libx264"),
+                    # #282: encoder = requested family; these say whether it held.
+                    "amf_fallback":    int(_a.get("amf_fallback", 0)),
+                    "amf_fallback_batches": int(AMF_FALLBACK_BATCHES[0]),
                     "opening_transition_on": bool(int(_a.get("opening_transition_on", 0))),
                     "closing_transition_on": bool(int(_a.get("closing_transition_on", 0))),
                     "t_boundary_reencode_s": float(_a.get("boundary_reencode_s", 0)),

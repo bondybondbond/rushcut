@@ -63,7 +63,7 @@ from .transitions import (
 )
 from .trim import Window, trim_window, video_duration, window_input_args  # partial-GOP trim_smart() (#104) explored and removed --
                           # 19-31% real-render regression under contention, see #104
-from .utils import FFMPEG, ffmpeg_run, ffmpeg_run_progress, ffprobe_json, get_duration, get_frame_size, has_audio, log_av_sync
+from .utils import FFMPEG, FFmpegError, looks_like_native_crash, ffmpeg_run, ffmpeg_run_progress, ffprobe_json, get_duration, get_frame_size, has_audio, log_av_sync
 from .zoom import build_zoom_vf
 
 log = logging.getLogger(__name__)
@@ -529,6 +529,58 @@ def inject_silence_where_needed(
 # ---------------------------------------------------------------------------
 # Main pipeline
 # ---------------------------------------------------------------------------
+
+# #282: how many encode calls fell back from AMF to libx264 in the current render.
+# A module-level list (read as [0]) so run.py can put it in render-timing-log.jsonl
+# without a new ANALYSIS key. Both run in one Python process.
+AMF_FALLBACK_BATCHES = [0]
+
+
+def _amf_run_with_fallback(
+    cmd: list,
+    fallback_cmd_fn,
+    *,
+    is_amf: bool,
+    fallback_flag: list,
+    fallback_count: list,
+    on_tick=None,
+    total_duration_s=None,
+    label: str = "",
+) -> bool:
+    """Run cmd; on AMF failure rebuild with libx264 and retry once (#282: testable core).
+
+    Returns True if this call fell back. Behaviour is the former closure in
+    run_pipeline, plus: bumps fallback_count[0] and, when ffmpeg died with no
+    error text (native crash), logs one extra WARNING naming it.
+    """
+    try:
+        ffmpeg_run_progress(cmd, on_tick, total_duration_s)
+        return False
+    except RuntimeError as e:
+        if not is_amf:
+            raise
+        # This handler fires for ANY AMF encode failure, not just the
+        # documented #64 (yuv420p->yuv444p swscaler negotiation) case --
+        # e.g. #86 is a "Permission denied" opening the segment output
+        # over a WSL UNC path, a distinct root cause. Do not assume #64
+        # from this log line alone; read the actual ffmpeg stderr above.
+        log.warning(
+            "[encoder] *** AMF FALLBACK *** AMF_FALLBACK=1 encode failed "
+            "-- retrying on libx264 (slow CPU encode + mixed-encoder concat risk): %s",
+            e,
+        )
+        if looks_like_native_crash(e):
+            log.warning(
+                "[encoder] ffmpeg.exe exited %s with no error text: native crash "
+                "(through WSL, 5 = 0xC0000005 access violation); see Windows "
+                "Application log / %%LOCALAPPDATA%%\\CrashDumps; %s",
+                getattr(e, "returncode", "?"), label,
+            )
+        fallback_flag[0] = True
+        fallback_count[0] += 1
+        ffmpeg_run(fallback_cmd_fn())
+        return True
+
 
 def run_pipeline(
     job: dict,
@@ -1161,7 +1213,10 @@ def run_pipeline(
     if is_amf and any(c.get("proxy_status") != "done" for c in clips):
         log.warning("[encoder] WARNING: background proxy gen may be running -- AMF throughput may be reduced")
 
-    def _run_with_amf_fallback(cmd: list, fallback_cmd_fn, on_tick=None, total_duration_s=None) -> bool:
+    AMF_FALLBACK_BATCHES[0] = 0
+    amf_fallback_batches = AMF_FALLBACK_BATCHES
+
+    def _run_with_amf_fallback(cmd: list, fallback_cmd_fn, on_tick=None, total_duration_s=None, label: str = "") -> bool:
         """Run cmd; on AMF failure rebuild with libx264 and retry once.
 
         Returns True if this call fell back to libx264, False if it stayed on
@@ -1171,29 +1226,14 @@ def run_pipeline(
 
         #119: on_tick/total_duration_s (optional) enable interior progress
         ticks during the PRIMARY encode attempt via ffmpeg_run_progress. The
-        rare libx264 retry-on-AMF-failure below stays on plain ffmpeg_run --
-        uncommon secondary path, not worth the added complexity.
+        rare libx264 retry-on-AMF-failure stays on plain ffmpeg_run.
+        #282: logic lives in module-level _amf_run_with_fallback (testable).
         """
-        try:
-            ffmpeg_run_progress(cmd, on_tick, total_duration_s)
-            return False
-        except RuntimeError as e:
-            if is_amf:
-                # This handler fires for ANY AMF encode failure, not just the
-                # documented #64 (yuv420p->yuv444p swscaler negotiation) case --
-                # e.g. #86 is a "Permission denied" opening the segment output
-                # over a WSL UNC path, a distinct root cause. Do not assume #64
-                # from this log line alone; read the actual ffmpeg stderr above.
-                log.warning(
-                    "[encoder] *** AMF FALLBACK *** AMF_FALLBACK=1 encode failed "
-                    "-- retrying on libx264 (slow CPU encode + mixed-encoder concat risk): %s",
-                    e,
-                )
-                amf_fallback_flag[0] = True
-                ffmpeg_run(fallback_cmd_fn())
-                return True
-            else:
-                raise
+        return _amf_run_with_fallback(
+            cmd, fallback_cmd_fn, is_amf=is_amf, fallback_flag=amf_fallback_flag,
+            fallback_count=amf_fallback_batches, on_tick=on_tick,
+            total_duration_s=total_duration_s, label=label,
+        )
 
     # #121/#122: ANALYSIS emit below reads these -- computed once, ahead of
     # the render path, so open/close transitions apply uniformly regardless
@@ -1393,7 +1433,9 @@ def run_pipeline(
                 bi + 1, len(plan), idxs, start, n_frames, g_start, g_end,
                 _mem_available_mb(),
             )
-            fell_back = _run_with_amf_fallback(cmd, _fb_batch)
+            fell_back = _run_with_amf_fallback(
+                cmd, _fb_batch, label=f"batch {bi} transitions={bnames}"
+            )
             encoder_outcome_by_idx[bi] = not fell_back
             # #119: tick once per completed batch -- real progress, not a
             # fake timer. Batches are the natural granularity for U1g; no
@@ -1531,7 +1573,9 @@ def run_pipeline(
                 "inner_dur=%.3fs size=%dx%d force_libx264=%s",
                 idx, seg.name, is_open, is_close, seg_dur, iw, ih, force_libx264,
             )
-            fell_back = _run_with_amf_fallback(pp_cmd, _fb)
+            fell_back = _run_with_amf_fallback(
+                pp_cmd, _fb, label=f"boundary re-encode idx={idx}"
+            )
 
             # Belt-and-braces: we requested this segment's OWN prior encoder
             # choice (force_libx264=False because encoder_outcome_by_idx said
@@ -1826,7 +1870,8 @@ def run_pipeline(
             report(int(_lo + frac * (_hi - _lo)))
 
         _run_with_amf_fallback(
-            cmd, _fallback_multi, on_tick=_multi_tick, total_duration_s=_multi_total_s
+            cmd, _fallback_multi, on_tick=_multi_tick, total_duration_s=_multi_total_s,
+            label="monolithic",
         )
 
     encoder_name = codec_args[1] if len(codec_args) > 1 else "libx264"

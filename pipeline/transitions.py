@@ -68,6 +68,8 @@ _TRANSITION_MAP = {
 # SYNC: keep in sync with SHUFFLE_POOL in src/pages/Arrange.tsx (different names; its "zoom" is
 # "fade" here, #299). Guard: pipeline/_test_transition_list.py. A pool change needs a
 # render_cache._CACHE_VER bump: the cache signature does not hold the pool.
+# A new member must also pass pipeline/_test_win_ffmpeg_transitions.py (#282): the 4K encode
+# runs on the Windows ffmpeg.exe, and its xfade=squeezev crashed it (0xC0000005).
 _SHUFFLE_POOL = ["fade", "fadeblack", "wipeleft", "wipedown", "hrslice"]
 
 XFADE_DUR = 1.5  # seconds -- the longest any single cut can be

@@ -1,10 +1,11 @@
 """
-pipeline/utils.py — Shared FFmpeg helpers used across all pipeline modules.
+pipeline/utils.py â€” Shared FFmpeg helpers used across all pipeline modules.
 """
 
 import json
 import logging
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -16,8 +17,50 @@ FFMPEG  = os.environ.get("FFMPEG_BIN",  "/usr/bin/ffmpeg")
 FFPROBE = os.environ.get("FFPROBE_BIN", "/usr/bin/ffprobe")
 
 
+class FFmpegError(RuntimeError):
+    """An ffmpeg run exited non-zero (#282). Subclasses RuntimeError, so every
+    existing `except RuntimeError` keeps working; the message text is unchanged.
+    Carries returncode and the stderr tail for crash detection."""
+
+    def __init__(self, message: str, returncode: int, stderr_tail: str = ""):
+        super().__init__(message)
+        self.returncode = returncode
+        self.stderr_tail = stderr_tail
+
+
+# An ffmpeg that wrote one of these to stderr failed "normally" (it said why).
+_FFMPEG_ERROR_LINE = re.compile(
+    r"Error|error|Invalid|failed|Conversion failed|No such|Permission denied"
+)
+
+
+def looks_like_native_crash(e: BaseException) -> bool:
+    """True when ffmpeg died with a non-zero exit and printed no error text (#282).
+
+    A native crash (e.g. Windows 0xC0000005, seen through WSL as exit 5) leaves
+    no ffmpeg error line, only banner/stream/progress output. Generic on purpose:
+    no lookup table of exit codes. The banner's `configuration:` line is skipped
+    because build flags can contain words like "error".
+    """
+    code = getattr(e, "returncode", 0)
+    if not code:
+        return False
+    tail = getattr(e, "stderr_tail", "") or ""
+    if tail.startswith("(could not read"):
+        return False  # unknown, not evidence of a crash
+    lines = tail.splitlines()
+    if len(tail) >= 4000:
+        lines = lines[1:]  # the tail was cut mid-line: drop the partial first line
+    for line in lines:
+        if line.lstrip().startswith("configuration:"):
+            continue
+        if _FFMPEG_ERROR_LINE.search(line):
+            return False
+    return True
+
+
 def ffmpeg_run(cmd: list[str]) -> None:
-    """Run an FFmpeg command, raising RuntimeError with stderr on failure.
+    """Run an FFmpeg command, raising FFmpegError (a RuntimeError) with stderr on failure.
 
     FFmpeg stderr is redirected to a Windows-path file so it survives WSL
     restarts (critical for diagnosing crashes) and avoids the 64KB pipe-buffer
@@ -53,10 +96,11 @@ def ffmpeg_run(cmd: list[str]) -> None:
                 stderr_tail = "(could not read stderr log)"
         else:
             stderr_tail = getattr(result, "stderr", "")[-4000:] if result else ""
-        raise RuntimeError(
+        raise FFmpegError(
             f"FFmpeg failed (exit {result.returncode}):\n"
             f"CMD: {' '.join(str(c) for c in cmd)}\n"
-            f"STDERR: {stderr_tail}"
+            f"STDERR: {stderr_tail}",
+            result.returncode, stderr_tail,
         )
 
 
@@ -130,10 +174,11 @@ def ffmpeg_run_progress(cmd: list[str], on_tick=None, total_duration_s: float | 
                     stderr_tail = f.read()[-4000:]
             except Exception:
                 stderr_tail = "(could not read stderr log)"
-        raise RuntimeError(
+        raise FFmpegError(
             f"FFmpeg failed (exit {returncode}):\n"
             f"CMD: {' '.join(str(c) for c in tracked_cmd)}\n"
-            f"STDERR: {stderr_tail}"
+            f"STDERR: {stderr_tail}",
+            returncode, stderr_tail,
         )
 
 
@@ -189,7 +234,7 @@ def log_av_sync(path: str | Path, label: str) -> None:
                 s.get("r_frame_rate", "N/A"),
             )
     except Exception as exc:
-        log.warning("[sync-check] %s: ffprobe failed — %s", label, exc)
+        log.warning("[sync-check] %s: ffprobe failed â€” %s", label, exc)
 
 
 def has_audio(path: str | Path) -> bool:

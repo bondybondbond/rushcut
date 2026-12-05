@@ -1734,3 +1734,10 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 
 **Problem:** the closing fade adds 4 frames to the picture but 0.1 s to the sound, so with AAC rounding the sound ended a few ms early, `-shortest` cut the picture and the #114 drift guard aborted the render. The 0.1 s opening-fade delay made the sound longer whenever an opening fade was on, so only close-only films failed until that delay was fixed.
 **Solution:** fit the sound's last pass to the picture's measured length (`apad=whole_dur=L,atrim=0:L`, L = probed frames / exact fps fraction) and mux without `-shortest`. When removing a timing error, re-test every combination: a compensating error may stop compensating.
+
+---
+
+## FFmpeg — Gyan 8.0.1 `xfade=squeezev` crashes (0xC0000005); through WSL it is exit 5 with no stderr (#282)
+
+**Problem:** on 2026-11-22 a 4K export fell back from h264_amf to libx264 on 2 of 7 batches with nothing in the log saying why. The Windows `ffmpeg.exe` (Gyan 8.0.1 full_build) crashes with an access violation on `xfade=transition=squeezev` at any resolution (4K and 1080p tested); `fade`, `fadeblack`, `wipeleft`, `wipedown`, `hrslice`, `squeezeh` are fine. 1080p renders use WSL ffmpeg 6.1.1, which handled it, so only 4K was hit. Barn door was removed from the app under #286.
+**Solution / how to recognise it:** a Windows crash seen through WSL interop shows as exit `code & 0xFF` (0xC0000005 -> 5) and no stderr text. Confirm in the Windows Application log (event 1000, faulting module `ffmpeg.exe`) and `%LOCALAPPDATA%\CrashDumps` (the dump holds the command line). The pipeline now logs such a batch as a native crash (`utils.looks_like_native_crash`) and counts fallbacks in `render-timing-log.jsonl` (`amf_fallback_batches`). Any new shuffle-pool member must pass `pipeline/_test_win_ffmpeg_transitions.py`. A join check on a finished film must decode sequentially (`trim=`): `-ss` input seeking shows all-zero frames before joins that sequential decode shows as normal picture.
