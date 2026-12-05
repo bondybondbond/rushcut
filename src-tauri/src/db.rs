@@ -114,6 +114,34 @@ pub fn db_path() -> std::path::PathBuf {
         .join("rushcut.db")
 }
 
+/// #289: the render timing log lives beside the DB (normal launch: %APPDATA%\rushcut,
+/// isolated QA: RUSHCUT_DATA_DIR), never in %TEMP%. Derived from db_path() so it inherits
+/// the same override. This function only builds the path: it never creates the directory
+/// (an in-session MSIX Rust would create it in the package container; the pipeline
+/// creates the real one).
+pub fn timing_log_path() -> std::path::PathBuf {
+    timing_log_path_for(&db_path())
+}
+
+fn timing_log_path_for(db: &std::path::Path) -> std::path::PathBuf {
+    db.parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default()
+        .join("render-timing-log.jsonl")
+}
+
+#[cfg(test)]
+mod timing_log_tests {
+    use super::timing_log_path_for;
+    use std::path::PathBuf;
+
+    #[test]
+    fn log_sits_beside_the_db() {
+        let p = timing_log_path_for(&PathBuf::from("X:\\data\\rushcut.db"));
+        assert_eq!(p, PathBuf::from("X:\\data").join("render-timing-log.jsonl"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Init
 // ---------------------------------------------------------------------------

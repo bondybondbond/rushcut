@@ -13,6 +13,7 @@
  * It only judges the MECHANICS. Picture quality stays with the owner.
  */
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { spawnSync } from "child_process";
 import { trackTestProject } from "./helpers/testProjects";
@@ -43,6 +44,14 @@ let QA_TEMP = "";
 let QA_APPDATA = "";
 const CUT_MS = 4500;
 const WSL = (args: string[]) => spawnSync("wsl", ["-d", "Ubuntu-24.04", "-u", "root", "--", ...args], { encoding: "utf8" });
+/** #289: size:mtime of the REAL live timing log, read through WSL (never MSIX-redirected).
+ *  "absent" only when stat says the file does not exist; any other failure is null (check not run). */
+const realTimingLogStat = (): string | null => {
+  const p = `/mnt/c/Users/${os.userInfo().username}/AppData/Roaming/rushcut/render-timing-log.jsonl`;
+  const r = WSL(["stat", "-c", "%s:%Y", p]);
+  if (r.status === 0) return (r.stdout ?? "").trim() || null;
+  return /No such file/i.test(r.stderr ?? "") ? "absent" : null;
+};
 
 // ---- phases ------------------------------------------------------------------------------------
 const phases: Array<{ name: string; startedAt: string; seconds: number; ok: boolean; error?: string }> = [];
@@ -106,6 +115,7 @@ describe("#237 reusable acceptance run", function () {
     state.proxyTagExpected = readProxyTag(libRs) ?? "";
     expect(state.proxyTagExpected).not.toBe("");                       // fail closed: no tag constant, no run
 
+    const realTimingBefore = realTimingLogStat();   // #289 negative check: this run must not touch the live log
     const realBefore = loadSnapshot(path.join(QA_ROOT, "real-before.json"));   // null => not checkable (reported as WARN)
     const wslCacheBefore = (WSL(["ls", "-1", "/tmp/rushcut-render-cache"]).stdout ?? "").split(/\r?\n/).filter(Boolean);
     const foreign = (process.env.QA_FOREIGN_RUSHCUT ?? "0") !== "0";
@@ -323,9 +333,12 @@ describe("#237 reusable acceptance run", function () {
         } catch { /* leave null; the checker fails closed */ }
       }
       state.jobId = jobId;
+      const qaTimingLog = path.join(process.env.QA_DATA_DIR ?? "", "render-timing-log.jsonl");
       try {
-        const tl = fs.readFileSync(path.join(logDir, "render-timing-log.jsonl"), "utf8").split(/\r?\n/).filter(Boolean);
-        state.timingRows = tl.map((l) => { try { return JSON.parse(l); } catch { return {}; } });
+        // #289: the log lives beside the QA DB, not in the QA temp. Malformed lines are skipped.
+        const tl = fs.readFileSync(qaTimingLog, "utf8").split(/\r?\n/).filter(Boolean);
+        state.timingRows = [];
+        for (const l of tl) { try { const o = JSON.parse(l); if (o && typeof o === "object") state.timingRows.push(o); } catch { /* skip torn line */ } }
       } catch { state.timingRows = []; }
 
       // isolation proof, from where files physically landed
@@ -333,7 +346,15 @@ describe("#237 reusable acceptance run", function () {
       const changed = realBefore ? changedSince(realBefore, snapshotReal(QA_ROOT)) : [];
       state.isolation = {
         qaProxiesLanded: fs.existsSync(proxyDir) && fs.readdirSync(proxyDir).some((f) => f.endsWith(".mp4")),
-        qaTempLanded: fs.existsSync(path.join(logDir, "render-timing-log.jsonl")) && logs.length === 1 && fs.existsSync(path.join(logDir, "proxy-bg.log")),
+        // #289: "temp/logs landed" = job log + proxy-bg.log in the QA temp, the timing log in the QA DATA dir,
+        // and NO timing log in the QA temp.
+        qaTempLanded: fs.existsSync(qaTimingLog) && logs.length === 1 && fs.existsSync(path.join(logDir, "proxy-bg.log"))
+          && !fs.existsSync(path.join(logDir, "render-timing-log.jsonl")),
+        // null = not checkable: WSL stat failed, or another rushcut.exe was alive (it may legitimately append).
+        realTimingLogUnchanged: (() => {
+          const after = realTimingLogStat();
+          return foreign || realTimingBefore === null || after === null ? null : after === realTimingBefore;
+        })(),
         qaDbLanded: fs.existsSync(path.join(process.env.QA_DATA_DIR ?? "", "rushcut.db")),
         realNewFiles: foreign || !realBefore ? null : changed.map((p) => redactAll(p)),
       };

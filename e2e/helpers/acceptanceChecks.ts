@@ -37,7 +37,8 @@ export interface AcceptanceInput {
   jobLogMtimeMs: number | null;
   /** jobs.analysis_summary for this job id ("k=v,k=v"), null = missing. */
   analysis: string | null;
-  /** Rows parsed from the QA instance's own render-timing-log.jsonl (fresh file per run). */
+  /** Rows parsed from the QA instance's own render-timing-log.jsonl (#289: beside the QA DB, i.e. QA_DATA_DIR,
+   *  fresh file per run; malformed lines already skipped by the reader). */
   timingRows: Array<Record<string, unknown>>;
   output: { codec: string; width: number; height: number; durationS: number } | null;
   wallRenderS: number | null;
@@ -49,7 +50,10 @@ export interface AcceptanceInput {
   trimmerNote?: string;
   isolation: {
     qaProxiesLanded: boolean;
+    /** QA job log + proxy-bg.log in the QA temp AND the timing log in the QA data dir (not in the QA temp). */
     qaTempLanded: boolean;
+    /** #289: the real live render-timing-log.jsonl has the same size/mtime as before the run (absent counts). Optional: unset = not checked. */
+    realTimingLogUnchanged?: boolean | null;
     qaDbLanded: boolean;
     /** New/changed files seen in the real locations; null = not checkable (another rushcut.exe alive). */
     realNewFiles: string[] | null;
@@ -111,8 +115,10 @@ export function evaluate(i: AcceptanceInput): Row[] {
     const f = i.isolation;
     const landed = f.qaProxiesLanded && f.qaTempLanded && f.qaDbLanded;
     let st: Status = "PASS";
-    let actual = `QA root holds proxies=${f.qaProxiesLanded}, temp/logs=${f.qaTempLanded}, db=${f.qaDbLanded}; `;
+    let actual = `QA root holds proxies=${f.qaProxiesLanded}, logs+timing log=${f.qaTempLanded}, db=${f.qaDbLanded}; `;
     if (!landed) st = "FAIL";
+    if (f.realTimingLogUnchanged === false) { st = "FAIL"; actual += "the REAL live render-timing-log.jsonl CHANGED during this run; "; }
+    else if (f.realTimingLogUnchanged === null) { actual += "live timing-log check NOT run (WSL stat failed or another rushcut.exe alive); "; if (st === "PASS") st = "WARN"; }
     if (f.realNewFiles === null) {
       actual += "real-location check NOT run (another rushcut.exe was alive, or the pre-start baseline was missing)";
       if (st === "PASS") st = "WARN";

@@ -49,6 +49,41 @@ def win_to_wsl(path: str) -> str:
     return p
 
 
+def _write_timing_row(manifest: dict, manifest_path: Path, record: dict) -> Path:
+    """#289: append ONE timing row to the durable log named by manifest["timing_log_path"]
+    (beside the DB). A manifest without the field (hand-built harness, self-test) falls back to
+    beside the manifest, with a visible warning. The row goes out as one os.write of a full
+    line on an O_APPEND fd so concurrent writers do not interleave; readers still skip
+    malformed lines. Raises on failure: the caller catches it and only warns (a timing-log
+    problem never fails a render)."""
+    raw = manifest.get("timing_log_path")
+    if raw:
+        timing_log = Path(raw)
+    else:
+        timing_log = Path(manifest_path).parent / "render-timing-log.jsonl"
+        logging.warning("[run.py] timing_log_path missing, writing beside manifest")
+    timing_log.parent.mkdir(parents=True, exist_ok=True)
+    data = (json.dumps(record) + "\n").encode("utf-8")
+    fd = os.open(str(timing_log), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        view = memoryview(data)
+        while len(view):
+            n = os.write(fd, view)
+            view = view[n:]
+    finally:
+        os.close(fd)
+    return timing_log
+
+
+def _safe_write_timing_row(manifest: dict, manifest_path: Path, record: dict):
+    """Never raises: a timing-log failure only warns."""
+    try:
+        return _write_timing_row(manifest, manifest_path, record)
+    except Exception as log_err:
+        logging.warning("[run.py] timing log write failed: %s", log_err)
+        return None
+
+
 def on_progress(pct: int) -> None:
     print(f"PROGRESS:{pct}", flush=True)
 
@@ -332,9 +367,7 @@ def main() -> None:
                     "closing_transition_on": bool(int(_a.get("closing_transition_on", 0))),
                     "t_boundary_reencode_s": float(_a.get("boundary_reencode_s", 0)),
                 }
-                timing_log = manifest_path.parent / "render-timing-log.jsonl"
-                with open(timing_log, "a") as f:
-                    f.write(json.dumps(record) + "\n")
+                _safe_write_timing_row(manifest, manifest_path, record)
             except Exception as log_err:
                 logging.warning("[run.py] timing log write failed: %s", log_err)
 

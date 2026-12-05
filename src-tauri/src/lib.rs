@@ -1989,6 +1989,9 @@ async fn start_job(
     let manifest = json!({
         "job_id": job_id,
         "instance": instance,
+        // #289: durable timing log beside the DB (RUSHCUT_DATA_DIR-aware). Path only: Rust
+        // never creates the directory; run.py mkdirs it (WSL writes the real path).
+        "timing_log_path": win_to_wsl(&db::timing_log_path().to_string_lossy()),
         // Batch Q: full Windows path to ffmpeg.exe for Python's h264_amf encode path.
         "win_ffmpeg_path": resolve_win_ffmpeg_path(),
         "clips": included_clips.iter().map(|c| {
@@ -3347,7 +3350,8 @@ enum TempKind { Work, Log }
 /// Map a directory entry name to (job id, kind) or None. ONLY these shapes are ever swept:
 /// `<uuid>.json`, `<uuid>.pid`, `<uuid>/` (Work) and `pipeline-<uuid>.log` (Log), plus a
 /// `.sweep` claim left by an interrupted earlier sweep of one of those. Everything else
-/// (render-timing-log.jsonl, proxy-bg.log, playback-trace.log, proxy-timing.json,
+/// (render-timing-log.jsonl [since #289 it lives beside the DB, but an old stray copy here
+/// stays protected], proxy-bg.log, playback-trace.log, proxy-timing.json,
 /// pipeline-latest.log, `<clip>-thumb.jpg`, ...) returns None and is never touched.
 fn classify_temp_item(name: &str, is_dir: bool) -> Option<(String, TempKind)> {
     let base = name.strip_suffix(".sweep").unwrap_or(name);
@@ -4710,6 +4714,8 @@ mod vacuum_tests {
         let dir = scratch("db");
         std::env::set_var("RUSHCUT_DATA_DIR", &dir);
         assert_eq!(super::vacuum_proxies_cmd(), "skipped=isolated_data_dir");
+        // #289: the timing log path follows the same override (this test owns the env var).
+        assert_eq!(crate::db::timing_log_path(), std::path::PathBuf::from(&dir).join("render-timing-log.jsonl"));
         let conn = rusqlite::Connection::open(crate::db::db_path()).unwrap();
         conn.execute_batch(
             "CREATE TABLE projects (id TEXT, name TEXT, created_at TEXT);

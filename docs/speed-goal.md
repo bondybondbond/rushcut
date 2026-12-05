@@ -15,7 +15,9 @@ Film quality now comes first until it matches Resolve; render speed is hygiene w
 
 Superseded on 2026-11-11: "Cold render: 5 min max (any project size, any resolution)" and "close the gap to Resolve's render speed" as an existential goal. The numbers and learning log below are history, kept as evidence.
 
-## Current speed logs (real numbers, from `%TEMP%\rushcut\render-timing-log.jsonl`)
+## Current speed logs (real numbers, from `%APPDATA%\rushcut\render-timing-log.jsonl`)
+
+Since #289 the log lives beside the DB (an isolated QA instance writes it beside its own DB); rows written before that lived in `%TEMP%\rushcut`. Readers must exclude `instance=wdio` rows (the main WDIO config shares the live DB, so its rows land in the live log, tagged). The log keeps the pipeline timings (`t_total_s`) durable; it does NOT measure the wait from pressing Render to the finished film, which stays an open gap.
 
 **Big case — 19 clips, 4K, crossfade, AMF (Stagecoach test project):**
 | stage | range | % of total |

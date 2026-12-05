@@ -88,6 +88,7 @@ const mutations: Mut[] = [
   ["analysis missing", "binding", (i) => { i.analysis = null; }],
   ["state landed outside the QA root", "isolation", (i) => { i.isolation.qaProxiesLanded = false; }],
   ["new file in a real location", "isolation", (i) => { i.isolation.realNewFiles = ["C:\\real\\rushcut\\proxies\\x.mp4"]; }],
+  ["#289 live timing log changed", "isolation", (i) => { i.isolation.realTimingLogUnchanged = false; }],
 ];
 for (const [name, rowId, apply] of mutations) {
   const i = good();
@@ -108,6 +109,8 @@ for (const [name, rowId, apply] of mutations) {
   say(byId(r2, "render_time").status === "WARN" && exitCodeFor(r2) === 0, "render 450 s is WARN (5-10 minute band), exit 0");
   const k = good(); k.isolation.realNewFiles = null;
   say(byId(evaluate(k), "isolation").status === "WARN", "real-location check not runnable is WARN");
+  const k2 = good(); k2.isolation.realTimingLogUnchanged = null;
+  say(byId(evaluate(k2), "isolation").status === "WARN", "#289 live timing-log check not runnable is WARN");
   const l = good(); l.expectSegmented = false; l.jobLog = l.jobLog!.replace(/.*segmented render:.*\n/, "").replace(/.*segment frames=.*\n/, "");
   say(byId(evaluate(l), "drift").status === "SKIP", "short project (segmentation not expected): drift row is SKIP");
   const m = good(); m.res = "1080p"; m.analysis = m.analysis!.replace(/h264_amf/, "libx264"); m.jobLog = m.jobLog!.replace("encoder=h264_amf is_amf=True", "encoder=libx264 is_amf=False");
