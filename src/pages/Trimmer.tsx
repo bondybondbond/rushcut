@@ -1458,7 +1458,11 @@ export default function Trimmer() {
     const idx = pendingCardAdvanceIdxRef.current;
     const clip = idx === null ? undefined : inFilmRef.current[idx];
     const v = getFilmVideo(activeFilmSlotRef.current === "a" ? "b" : "a");
-    if (!clip || !v || slotReady(v, clip)) return false;
+    if (!clip || !v) return false;
+    if (slotReady(v, clip)) {
+      diagLog(`card-wait trim ms=0 clip=${clip.id}`); // #312: measure real waits
+      return false;
+    }
     primeCardTarget();
     cardWaitingRef.current = true; // a pause keeps this set, so resume waits again
     const startedAt = performance.now();
@@ -1471,6 +1475,7 @@ export default function Trimmer() {
         console.warn("[trimmer] next clip not ready after card, continuing", clip.id);
         diagLog(`card-wait timeout clip=${clip.id} readyState=${v.readyState}`);
       }
+      diagLog(`card-wait trim ms=${Math.round(performance.now() - startedAt)} ready=${ready} clip=${clip.id}`); // #312
       stopCardHoldTicker();
       continueFromCardHold(true);
     }, 50);
