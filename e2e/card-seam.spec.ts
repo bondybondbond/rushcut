@@ -18,6 +18,7 @@
  */
 import { trackTestProject } from "./helpers/testProjects";
 import { seedRenderPrefs } from "./helpers/renderPrefs";
+import { startScreencast, frameSignatures, distance, isFlat } from "./helpers/screencast";
 
 type Screen = "sound" | "trimmer";
 type Row = { t: number; film: number; clip: string; mediaMs: number; paused: boolean; card: boolean; audioPaused: boolean | null };
@@ -27,6 +28,7 @@ type Inv = (c: string, a?: unknown) => Promise<unknown>;
 
 const BACK_TOL_MS = 40;
 const AHEAD_SLACK_MS = 250;
+const FLASH_DIST = 8; // mean grey-level difference: the same picture, give or take JPEG and a few frames of motion
 /** A crossfade puts the incoming clip on screen up to one overlap before the needle reaches it. */
 const SEAM_TOL_MS = 700;
 const CUTS: Array<[number, number]> = [[4956, 7256], [500, 3500], [500, 3500], [500, 3500], [500, 3500]];
@@ -480,6 +482,195 @@ describe("#305/#300 the hand-over around a title card", () => {
           const after = rows.slice(rows.reduce((last, r, i) => (r.card ? i : last), -1) + 1);
           expect(after.length).toBeGreaterThan(20);
           expectSmoothNeedle(analyse(after, await clipStarts()));
+        });
+      }
+
+      // The WebView sometimes raises a decode error mid-clip; the app then loads the clip again.
+      // Raised on demand here, on a chosen element, with an optional click in the same turn (while
+      // the reload is certainly still pending).
+      async function failVideo(which: "onScreen" | "hidden", label: string, then?: { button: string } | { seekAheadMs: number }) {
+        return (await browser.execute((w: string, mk: string, t: { button?: string; seekAheadMs?: number } | null) => {
+          const v = Array.from(document.querySelectorAll("video"))
+            .find((x) => x.src && (x.style.opacity === "1") === (w === "onScreen")) as HTMLVideoElement;
+          const media = v.currentTime * 1000;
+          const head = document.querySelector('[data-testid="filmstrip-playhead"]') as HTMLElement;
+          const film = Number(head.getAttribute("data-film-ms"));
+          (window as unknown as { __rec: unknown[] }).__rec.push({ mark: mk, t: performance.now() });
+          v.dispatchEvent(new Event("error"));
+          if (t?.button) (document.querySelector(`[data-testid="${t.button}"]`) as HTMLElement).click();
+          if (t?.seekAheadMs) {
+            const track = document.querySelector('[data-testid="sticky-filmstrip"] > div') as HTMLElement;
+            const tr = track.getBoundingClientRect();
+            const hr = head.getBoundingClientRect();
+            const pxPerMs = (hr.left - tr.left + track.scrollLeft) / film;
+            track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: Math.round(hr.left + pxPerMs * t.seekAheadMs), clientY: Math.round(tr.top + tr.height * 0.7) }));
+          }
+          return { media, film };
+        }, which, label, then ?? null)) as { media: number; film: number };
+      }
+
+      async function playInto(clipIdx: number, ms: number) {
+        const starts = await clipStarts();
+        await playPause(screen);
+        await browser.waitUntil(async () => (await browser.execute(() =>
+          Number(document.querySelector('[data-testid="filmstrip-playhead"]')?.getAttribute("data-film-ms")))) >= starts[clipIdx] + ms,
+          { timeout: 20_000, interval: 50 });
+      }
+
+      const worstBackOf = async (label: string) => analyse(rowsAfter(await readRec(), label), await clipStarts()).worstBack;
+      const playingClip1 = (rows: Row[]) => rows.find((r) => r.clip === project!.cuts[1] && !r.paused && r.mediaMs > 0);
+      const toggle = () => ({ button: screen === "sound" ? "master-playpause" : "trim-playpause" });
+
+      it("the preview video fails mid-clip: it carries on from there, the needle never steps back", async () => {
+        await playInto(1, 1500);
+        const at = await failVideo("onScreen", "fail");
+        await browser.pause(5000);
+        const rows = rowsAfter(await readRec(), "fail");
+        const res = analyse(rows, await clipStarts());
+        const resumed = playingClip1(rows);
+        console.log(`[card-seam] ${screen} video-error: at=${at.media.toFixed(0)}ms resumed=${resumed?.mediaMs}ms order=${res.order.join(",")} worstBack=${res.worstBack.toFixed(0)}ms`);
+        expect(resumed!.mediaMs).toBeGreaterThanOrEqual(at.media - 200);
+        expect(res.order.slice(0, 2)).toEqual([1, 2]);
+        expect(res.worstBack).toBeLessThanOrEqual(BACK_TOL_MS);
+      });
+
+      it("video fails, pause while it reloads: stays paused, resume carries on", async () => {
+        await playInto(1, 1000);
+        const at = await failVideo("onScreen", "fail", toggle());
+        await browser.pause(2000);
+        const still = rowsAfter(await readRec(), "fail").slice(10);
+        const playing = await browser.execute(() => Array.from(document.querySelectorAll("video")).filter((v) => !v.paused).length);
+        console.log(`[card-seam] ${screen} error-pause: playing videos=${playing} needle ${still[0].film} -> ${still[still.length - 1].film}`);
+        expect(playing).toBe(0);
+        expect(Math.abs(still[still.length - 1].film - still[0].film)).toBeLessThanOrEqual(BACK_TOL_MS);
+        await mark("resume");
+        await playPause(screen);
+        await browser.pause(3000);
+        const rows = rowsAfter(await readRec(), "resume");
+        expect(playingClip1(rows)!.mediaMs).toBeGreaterThanOrEqual(at.media - 200);
+        expect(await worstBackOf("fail")).toBeLessThanOrEqual(BACK_TOL_MS);
+      });
+
+      it("video fails, seek ahead in the same clip while it reloads: the click wins", async () => {
+        await playInto(1, 500);
+        const at = await failVideo("onScreen", "fail", { seekAheadMs: 1500 });
+        await browser.pause(3000);
+        const rows = rowsAfter(await readRec(), "fail");
+        const first = playingClip1(rows)!;
+        console.log(`[card-seam] ${screen} error-seek: media at=${at.media.toFixed(0)} first shown=${first.mediaMs} worstBack=${(await worstBackOf("fail")).toFixed(0)}ms`);
+        expect(first.mediaMs).toBeGreaterThanOrEqual(at.media + 1200);
+        expect(await worstBackOf("fail")).toBeLessThanOrEqual(BACK_TOL_MS);
+      });
+
+      it("the same failed video reports its error again while reloading: nothing else happens", async () => {
+        await playInto(1, 800);
+        // the app is known to get more than one error event for one failure
+        const at = (await browser.execute(() => {
+          const v = Array.from(document.querySelectorAll("video")).find((x) => x.src && x.style.opacity === "1") as HTMLVideoElement;
+          const src = v.src;
+          (window as unknown as { __rec: unknown[] }).__rec.push({ mark: "fail", t: performance.now() });
+          v.dispatchEvent(new Event("error"));
+          v.dispatchEvent(new Event("error"));
+          return { media: v.currentTime * 1000, untouched: v.src === src };
+        })) as { media: number; untouched: boolean };
+        await browser.pause(6000); // long enough to reach the next clip after a slow reload
+        const rows = rowsAfter(await readRec(), "fail");
+        const res = analyse(rows, await clipStarts());
+        console.log(`[card-seam] ${screen} error-repeat: failed element untouched=${at.untouched} resumed=${playingClip1(rows)?.mediaMs} order=${res.order.join(",")} worstBack=${res.worstBack.toFixed(0)}ms`);
+        expect(at.untouched).toBe(true);
+        expect(playingClip1(rows)!.mediaMs).toBeGreaterThanOrEqual(at.media - 200);
+        expect(res.order.slice(0, 2)).toEqual([1, 2]);
+        expect(res.worstBack).toBeLessThanOrEqual(BACK_TOL_MS);
+      });
+
+      it("video fails twice: the second reload uses the source file and still carries on", async () => {
+        await playInto(1, 300);
+        await failVideo("onScreen", "fail");
+        // the second failure must hit the reloaded clip, so wait until it is playing again
+        await browser.pause(200);
+        await browser.waitUntil(async () => !!playingClip1(rowsAfter(await readRec(), "fail")), { timeout: 10_000, interval: 100 });
+        await browser.pause(300);
+        const at = await failVideo("onScreen", "fail2");
+        await browser.pause(700); // before the clip ends and its element is reused
+        const source = await browser.execute((id: string) => Array.from(document.querySelectorAll("video"))
+          .some((v) => v.dataset.clipId === id && v.dataset.usingSource === "1"), project!.cuts[1]);
+        await browser.pause(5000); // the source file is larger: its load took 1.6 s in one run
+        const rows = rowsAfter(await readRec(), "fail2");
+        const resumed = playingClip1(rows);
+        console.log(`[card-seam] ${screen} error-twice: source=${source} at=${at.media.toFixed(0)} resumed=${resumed?.mediaMs}`);
+        expect(source).toBe(true);
+        expect(resumed!.mediaMs).toBeGreaterThanOrEqual(at.media - 200);
+        expect(await worstBackOf("fail")).toBeLessThanOrEqual(BACK_TOL_MS);
+      });
+
+      it("the hidden, preloaded video fails: the next clip still starts at its own start", async () => {
+        await playInto(1, 800);
+        await failVideo("hidden", "fail");
+        await browser.pause(4500);
+        const res = analyse(rowsAfter(await readRec(), "fail"), await clipStarts());
+        console.log(`[card-seam] ${screen} preload-error: order=${res.order.join(",")} badEntry=[${res.badEntry.join("; ")}]`);
+        expect(res.order.slice(0, 2)).toEqual([1, 2]);
+        // clip 1 is already running when the recording starts; every later clip must start at its start
+        expect(res.badEntry.filter((b) => !b.startsWith("c1 "))).toEqual([]);
+        expect(res.worstBack).toBeLessThanOrEqual(BACK_TOL_MS);
+      });
+
+      // Element state cannot show a flash of the previous picture; the drawn frames can.
+      // `plant` puts one there on purpose, to prove the check sees it.
+      for (const plant of [true, false]) {
+        it(`drawn frames around a card: the previous picture never comes back${plant ? " (control: a planted flash is caught)" : ""}`, async () => {
+          const starts = await clipStarts();
+          let flashes = 0;
+          let checked = 0;
+          for (let run = 0; run < (plant ? 1 : 3); run++) {
+            if (run > 0) await openScreen(screen);
+            await playPause(screen);
+            await browser.waitUntil(async () => (await browser.execute(() =>
+              Number(document.querySelector('[data-testid="filmstrip-playhead"]')?.getAttribute("data-film-ms")))) >= starts[2] + 1000,
+              { timeout: 20_000, interval: 50 });
+            // one continuous recording: the old picture is what was drawn right up to the click
+            const cast = await startScreencast();
+            await browser.pause(600);
+            const atClick = cast.count();
+            await clickCard(CARD_A, 0.5);
+            if (plant) {
+              await browser.execute(() => {
+                const seen = () => !!document.querySelector('[data-testid="film-card-hold"], [data-testid="trim-card-hold"]');
+                const before = Array.from(document.querySelectorAll("video")).find((x) => x.src && x.style.opacity === "1") as HTMLVideoElement;
+                // a copy of the outgoing picture, shown over everything for 120 ms once the card goes
+                const c = document.createElement("canvas");
+                c.width = before.videoWidth; c.height = before.videoHeight;
+                c.getContext("2d")!.drawImage(before, 0, 0);
+                const r = before.getBoundingClientRect();
+                c.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;object-fit:contain;z-index:999;display:none;background:#000`;
+                document.body.appendChild(c);
+                let had = false;
+                const iv = window.setInterval(() => {
+                  if (seen()) had = true;
+                  else if (had) {
+                    window.clearInterval(iv);
+                    c.style.display = "block";
+                    window.setTimeout(() => c.remove(), 120);
+                  }
+                }, 10);
+              });
+            }
+            await browser.pause(3500);
+            const sigs = await frameSignatures(await cast.stop());
+            const old = sigs.slice(0, atClick).filter((x) => !isFlat(x));
+            expect(old.length).toBeGreaterThan(3);
+            const firstCard = sigs.findIndex((x, k) => k >= atClick && isFlat(x));
+            expect(firstCard).toBeGreaterThanOrEqual(0);
+            const pictures = sigs.slice(firstCard).filter((x) => !isFlat(x));
+            const nearest = pictures.map((x) => Math.min(...old.map((o) => distance(x, o))));
+            checked += pictures.length;
+            flashes += nearest.filter((d) => d < FLASH_DIST).length;
+            console.log(`[card-seam] ${screen} frames: drawn=${sigs.length} pictures after card=${pictures.length} closest to old=${Math.min(...nearest).toFixed(1)}`);
+          }
+          console.log(`[card-seam] ${screen} frames${plant ? " planted" : ""}: checked=${checked} old-picture frames=${flashes}`);
+          expect(checked).toBeGreaterThan(plant ? 5 : 20);
+          if (plant) expect(flashes).toBeGreaterThan(0);
+          else expect(flashes).toBe(0);
         });
       }
 

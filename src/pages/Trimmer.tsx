@@ -104,6 +104,7 @@ export default function Trimmer() {
   // (B-lite park — pressing play just skips straight to the next clip, no countdown).
   const cardHoldAutoplayRef = useRef(false);
   const cardWaitingRef = useRef(false); // #305: the card is over, the next clip is still loading
+  const mediaErrorRef = useRef<{ clipId: string; at: number; n: number } | null>(null); // #305
   const filmModeRef = useRef(false);
   const filmPlayIdxRef = useRef(0);
   const inFilmRef = useRef<Clip[]>([]);
@@ -917,6 +918,7 @@ export default function Trimmer() {
   function stampSlot(v: HTMLVideoElement, clip: Clip) {
     v.dataset.clipId = clip.id;
     v.dataset.usingSource = clip.proxy_path ? "0" : "1";
+    delete v.dataset.errored;
   }
 
   function setSlotVisible(slot: "a" | "b" | "none") {
@@ -1588,6 +1590,42 @@ export default function Trimmer() {
     promoteToFilmClip(nextIdx);
   }
 
+  /** Where the sequence clock is inside `clip`, in the clip's own media time. */
+  function clockMediaMs(clip: Clip): number {
+    const seq = filmSeqRef.current;
+    const item = seq ? clipItem(seq, filmPlayIdxRef.current) : undefined;
+    const inMs = clip.in_ms ?? 0;
+    const into = item ? Math.max(0, seqClockRef.current.seqTimeMs - item.filmStartMs) : 0;
+    return Math.max(inMs, Math.min(inMs + into, (clip.out_ms ?? clip.duration_ms) - 50));
+  }
+
+  /**
+   * #305: the clip on screen raised a media error mid-play (a decode hiccup, or a bad preview copy).
+   * Load it again where it was, through the ordinary seek path, so the needle waits and pause and seek
+   * behave as for any seek: once from the same file, then from the source.
+   */
+  function recoverActiveClip(clip: Clip): boolean {
+    if (!isPlayingRef.current || seekPendingRef.current || cardHold || inFilmRef.current[filmPlayIdxRef.current]?.id !== clip.id) return false;
+    const now = performance.now();
+    const last = mediaErrorRef.current;
+    const n = last && last.clipId === clip.id && now - last.at < 10_000 ? last.n + 1 : 1;
+    mediaErrorRef.current = { clipId: clip.id, at: now, n };
+    if (n > 2 || (n === 2 && !clip.proxy_path)) return false; // the existing give-up rule applies
+    const mediaMs = clockMediaMs(clip);
+    // This element is dead until it is loaded again: a seek within the clip must not just move it.
+    const failed = getFilmVideo(activeFilmSlotRef.current);
+    if (failed) failed.dataset.errored = "1";
+    console.warn("[film] media error on the clip on screen, reloading it where it was", clip.id, n);
+    diagLog(`media-error reload clip=${clip.id} mediaMs=${Math.round(mediaMs)} attempt=${n}`);
+    cancelPreviewFades();
+    crossSeekToClip(filmPlayIdxRef.current, mediaMs, true, seqClockRef.current.seqTimeMs);
+    if (n === 2) {
+      (seekPendingRef.current as { reload: (srcUrl: string) => void } | null)?.reload(convertFileSrc(clip.local_path)); // set by the call above
+      setProxyFallbackClipId(clip.id);
+    }
+    return true;
+  }
+
   // #90: a Film-mode slot's <video> failed to load/play. Ported from Sound.tsx's
   // handleSlotError (#51), dual-buffer aware: the PRELOADED (inactive) slot retries
   // silently so it is ready when promoted; the ACTIVE slot recovers mid-playback and
@@ -1634,6 +1672,10 @@ export default function Trimmer() {
       return;
     }
 
+    // #305: one failure can report itself more than once; this element is already being replaced.
+    if (v.dataset.errored === "1") return;
+    if (isActive && recoverActiveClip(clip)) return;
+
     if (v.dataset.usingSource === "1" || !clip.proxy_path) {
       // Already on the source (or no proxy to fall back from) and still failing.
       // Double-fire guard: React can dispatch onError more than once for the same
@@ -1650,14 +1692,16 @@ export default function Trimmer() {
       return;
     }
 
-    // Proxy failed -> swap to the original source file at the clip's in-point.
+    // Proxy failed -> swap to the original source file: a preload starts at the in-point, a paused
+    // clip stays where the sequence clock holds it.
     const sourceSrc = convertFileSrc(clip.local_path);
-    const seekSec = (clip.in_ms ?? 0) / 1000;
+    const loadGen = slotGenRef.current[slot];
+    const paused = isActive && inFilmRef.current[filmPlayIdxRef.current]?.id === clip.id;
     v.dataset.usingSource = "1";
     v.src = sourceSrc;
     v.addEventListener("loadedmetadata", () => {
-      v.currentTime = seekSec;
-      if (isActive && isPlaying) v.play().catch(() => {});
+      if (slotGenRef.current[slot] !== loadGen) return; // #305: a later load owns this element now
+      v.currentTime = (paused ? clockMediaMs(clip) : (clip.in_ms ?? 0)) / 1000;
     }, { once: true });
     v.load();
 
@@ -1828,7 +1872,7 @@ export default function Trimmer() {
     filmModeRef.current = true;
     isSeekingRef.current = true;
 
-    if (filmPlayIdxRef.current === i && activeFilmSlotRef.current) {
+    if (filmPlayIdxRef.current === i && activeFilmSlotRef.current && getFilmVideo(activeFilmSlotRef.current)?.dataset.errored !== "1") {
       // Same clip — just seek within it; onSeeked resets isSeekingRef.
       const v = getFilmVideo(activeFilmSlotRef.current);
       if (v) {

@@ -240,6 +240,7 @@ export default function Sound() {
   const cardHoldTickerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const cardHoldStartAtRef = useRef(0);
   const cardWaitingRef = useRef(false); // #305: the card is over, the next clip is still loading
+  const mediaErrorRef = useRef<{ clipId: string; at: number; n: number } | null>(null); // #305
   const [cardHoldElapsedMs, setCardHoldElapsedMs] = useState(0);
   // #51/#97: persistent note shown when a clip's proxy is missing and we fell back to the
   // source file. Cleared when that clip's proxy-progress event fires or the user dismisses it.
@@ -579,6 +580,47 @@ export default function Sound() {
   function stampSlot(v: HTMLVideoElement, clip: Clip) {
     v.dataset.clipId = clip.id;
     v.dataset.usingSource = clip.proxy_path ? "0" : "1";
+    delete v.dataset.errored;
+  }
+
+  /** Where the sequence clock is inside `clip`, in the clip's own media time. */
+  function clockMediaMs(clip: Clip): number {
+    const seq = filmSeqRef.current;
+    const item = seq ? clipItem(seq, filmPlayIdxRef.current) : undefined;
+    const inMs = clip.in_ms ?? 0;
+    const into = item ? Math.max(0, seqClockRef.current.seqTimeMs - item.filmStartMs) : 0;
+    return Math.max(inMs, Math.min(inMs + into, (clip.out_ms ?? clip.duration_ms) - 50));
+  }
+
+  /**
+   * #305: the clip on screen raised a media error mid-play (a decode hiccup, or a bad preview copy).
+   * Load it again where it was, through the ordinary seek path, so the needle waits and pause and seek
+   * behave as for any seek: once from the same file, then from the source.
+   */
+  function recoverActiveClip(clip: Clip): boolean {
+    if (!filmPlayingRef.current || seekPendingRef.current || cardHold || inFilmRef.current[filmPlayIdxRef.current]?.id !== clip.id) return false;
+    const now = performance.now();
+    const last = mediaErrorRef.current;
+    const n = last && last.clipId === clip.id && now - last.at < 10_000 ? last.n + 1 : 1;
+    mediaErrorRef.current = { clipId: clip.id, at: now, n };
+    if (n > 2 || (n === 2 && !clip.proxy_path)) return false; // the existing give-up rule applies
+    const mediaMs = clockMediaMs(clip);
+    // This element is dead until it is loaded again: a seek within the clip must not just move it.
+    const failed = getFilmVideo(activeFilmSlotRef.current);
+    if (failed) failed.dataset.errored = "1";
+    console.warn("[film] media error on the clip on screen, reloading it where it was", clip.id, n);
+    diagLog(`media-error reload clip=${clip.id} mediaMs=${Math.round(mediaMs)} attempt=${n}`);
+    cancelPreviewFades();
+    if (sound.mood !== "none") {
+      syncMusic("pause", { play: false, positionMs: 0 });
+      syncMusic("same-source-reanchor", { play: false, positionMs: seqClockRef.current.seqTimeMs });
+    }
+    crossSeekToClip(filmPlayIdxRef.current, mediaMs, seqClockRef.current.seqTimeMs);
+    if (n === 2) {
+      (seekPendingRef.current as { reload: (srcUrl: string) => void } | null)?.reload(convertFileSrc(clip.local_path)); // set by the call above
+      setProxyFallbackClipId(clip.id);
+    }
+    return true;
   }
 
   // #51: a slot's <video> failed to load/play. If it was on the proxy, fall back to the
@@ -631,6 +673,10 @@ export default function Sound() {
       return;
     }
 
+    // #305: one failure can report itself more than once; this element is already being replaced.
+    if (v.dataset.errored === "1") return;
+    if (isActive && recoverActiveClip(clip)) return;
+
     if (v.dataset.usingSource === "1" || !clip.proxy_path) {
       // Already on the source (or no proxy to fall back from) and still failing.
       if (isActive && filmPlayingRef.current) {
@@ -640,14 +686,16 @@ export default function Sound() {
       return;
     }
 
-    // Proxy failed -> swap to the original source file at the clip's in-point.
+    // Proxy failed -> swap to the original source file: a preload starts at the in-point, a paused
+    // clip stays where the sequence clock holds it.
     const sourceSrc = convertFileSrc(clip.local_path);
-    const seekSec = (clip.in_ms ?? 0) / 1000;
+    const gen = slotGenRef.current[slot];
+    const paused = isActive && inFilmRef.current[filmPlayIdxRef.current]?.id === clip.id;
     v.dataset.usingSource = "1";
     v.src = sourceSrc;
     v.addEventListener("loadedmetadata", () => {
-      v.currentTime = seekSec;
-      if (isActive && filmPlayingRef.current) v.play().catch(() => {});
+      if (slotGenRef.current[slot] !== gen) return; // #305: a later load owns this element now
+      v.currentTime = (paused ? clockMediaMs(clip) : (clip.in_ms ?? 0)) / 1000;
     }, { once: true });
     v.load();
 
@@ -1730,7 +1778,9 @@ export default function Sound() {
       syncMusic("new-source", { play: sound.mood !== "none", positionMs: clamped });
     } else {
       const stillPlaying = filmPlayingRef.current && !isFilmPaused;
-      if (stillPlaying && filmPlayIdxRef.current !== idx) {
+      // #305: a failed element is replaced through the same cross-slot load, so music waits there too.
+      const failedEl = getFilmVideo(activeFilmSlotRef.current)?.dataset.errored === "1";
+      if (stillPlaying && (filmPlayIdxRef.current !== idx || failedEl)) {
         // #278: cross-clip seek during playback: music is silent until the clicked clip appears,
         // then restarts with it (see crossSeekToClip's reveal).
         syncMusic("pause", { play: false, positionMs: 0 });
@@ -1756,7 +1806,7 @@ export default function Sound() {
     }
 
     // Mid-playback or paused: use cross-slot seek if different clip, direct seek if same
-    if (filmPlayIdxRef.current === idx) {
+    if (filmPlayIdxRef.current === idx && getFilmVideo(activeFilmSlotRef.current)?.dataset.errored !== "1") {
       // Same clip — seek in the active slot directly
       const v = getFilmVideo(activeFilmSlotRef.current);
       if (v) {
