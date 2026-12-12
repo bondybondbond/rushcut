@@ -27,6 +27,7 @@ import {
 } from "@/utils/sequenceClock";
 import { getRenderPref, setRenderPref } from "@/utils/renderStore";
 import { runSlotFade, rampVolumeDown, fadeKindFor } from "@/utils/filmCrossfade";
+import { slotReady, slotStale, primeSlot, CARD_WAIT_MAX_MS } from "@/utils/filmSlot";
 
 type MusicMood = "none" | "cinematic" | "upbeat" | "chill" | "electronic" | "custom";
 type LibraryMood = "cinematic" | "upbeat" | "chill" | "electronic";
@@ -238,6 +239,7 @@ export default function Sound() {
   // the ticker (pause) preserves cardHoldElapsedMs so resuming continues from where it left off.
   const cardHoldTickerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const cardHoldStartAtRef = useRef(0);
+  const cardWaitingRef = useRef(false); // #305: the card is over, the next clip is still loading
   const [cardHoldElapsedMs, setCardHoldElapsedMs] = useState(0);
   // #51/#97: persistent note shown when a clip's proxy is missing and we fell back to the
   // source file. Cleared when that clip's proxy-progress event fires or the user dismisses it.
@@ -757,7 +759,8 @@ export default function Sound() {
     v.src = src;
     stampSlot(v, filmClip);
     v.addEventListener("loadedmetadata", () => {
-      if (!filmPlayingRef.current) return;
+      // #305: a superseded load leaves this listener behind; it must not move the newer source.
+      if (!filmPlayingRef.current || slotGenRef.current[slot] !== thisGen) return;
       v.addEventListener("seeked", activate, { once: true });
       v.currentTime = seekMs / 1000;
     }, { once: true });
@@ -910,11 +913,33 @@ export default function Sound() {
     // Preload for this slot may not have started/finished yet (very short clips can
     // outrun the lookahead preload) — fall back to a full load rather than gating on
     // a video that was never given the right src.
-    if (nextV.dataset.clipId !== nextClip.id) {
+    // #305: after a card never show the old clip again: if the next one is not ready (the wait ran
+    // out), go dark until it presents a frame.
+    if (fromCard && !slotReady(nextV, nextClip)) setSlotVisible("none");
+
+    if (slotStale(nextV, nextClip)) {
       // #197: the outgoing clip is no longer paused by the advance in overlap mode; the cold
       // reload below is a hard cut, so stop it here.
       if (overlapFade) getFilmVideo(activeFilmSlotRef.current)?.pause();
       loadIntoSlot(nextIdx, nextSlot);
+      return;
+    }
+
+    // #305: the card covered the load, so show the clip in the same turn the card goes (as Trim Film
+    // does); waiting for the frame gate below would show the previous clip for a moment.
+    if (fromCard && slotReady(nextV, nextClip)) {
+      const prevSlot: "a" | "b" = activeFilmSlotRef.current;
+      getFilmVideo(prevSlot)?.pause();
+      pendingGateSlotRef.current = null;
+      filmPlayIdxRef.current = nextIdx;
+      setFilmPlayIdx(nextIdx);
+      activeFilmSlotRef.current = nextSlot;
+      reconcileGateUntilRef.current = performance.now() + 350;
+      resetFilmPlaybackRate();
+      nextV.volume = Math.min(1, nextClip.clip_volume ?? 1.0);
+      setSlotVisible(nextSlot);
+      nextV.play().catch(() => {});
+      if (nextIdx + 1 < inFilmRef.current.length) preloadIntoSlot(nextIdx + 1, prevSlot);
       return;
     }
 
@@ -1278,8 +1303,9 @@ export default function Sound() {
     setCardHoldElapsedMs(0);
     filmPlayIdxRef.current = 0;
     activeFilmSlotRef.current = "a";
-    slotGenRef.current = { a: 0, b: 0 };
     pendingGateSlotRef.current = null;
+    slotGenRef.current.a++; // #305: loads still in flight from an earlier run must not match again
+    slotGenRef.current.b++;
     setFilmPlayIdx(0);
     setIsFilmPlaying(true);
 
@@ -1383,6 +1409,8 @@ export default function Sound() {
    * visibly moves, and fires continueFromCardHold at CARD_DUR_MS.
    */
   function startCardHoldTicker(fromMs: number, baseFilmMs: number) {
+    cardWaitingRef.current = false;
+    primeCardTarget(); // #305
     cardHoldStartAtRef.current = performance.now() - fromMs;
     // #163/#174: baseFilmMs is the telescoped card-region START (from the sequence).
     // The strip needle is derived elsewhere (`filmPositionMs` = cardHold.filmMs +
@@ -1442,22 +1470,68 @@ export default function Sound() {
     startCardHoldTicker(0, filmMs);
   }
 
+  /** #305: load the clip that follows the card into the hidden slot, while the card covers it. */
+  function primeCardTarget() {
+    const idx = pendingCardAdvanceIdxRef.current;
+    const clip = idx === null ? undefined : inFilmRef.current[idx];
+    if (idx === null || !clip) return;
+    const slot: "a" | "b" = activeFilmSlotRef.current === "a" ? "b" : "a";
+    const v = getFilmVideo(slot);
+    if (v) primeSlot(v, clip, () => preloadIntoSlot(idx, slot));
+  }
+
+  /**
+   * #305: the card is over but the next clip is not loaded yet. Keep the card up (needle parked) until
+   * it is, for at most CARD_WAIT_MAX_MS. The wait lives in the card ticker ref, so pause / seek / stop
+   * cancel it like the card itself. Returns false when there is nothing to wait for.
+   */
+  function waitForCardTarget(): boolean {
+    const idx = pendingCardAdvanceIdxRef.current;
+    const clip = idx === null ? undefined : inFilmRef.current[idx];
+    const v = getFilmVideo(activeFilmSlotRef.current === "a" ? "b" : "a");
+    if (!clip || !v || slotReady(v, clip)) return false;
+    primeCardTarget();
+    cardWaitingRef.current = true; // a pause keeps this set, so resume waits again
+    const startedAt = performance.now();
+    // Picture, needle and music stop together, like any player loading the next part.
+    filmPlayingRef.current = true;
+    setIsFilmPlaying(true);
+    setIsFilmPaused(false);
+    musicAudioRef.current?.pause();
+    cardHoldTickerRef.current = setInterval(() => {
+      const ready = slotReady(v, clip);
+      if (!ready && performance.now() - startedAt < CARD_WAIT_MAX_MS) return;
+      if (!ready) {
+        console.warn("[sound] next clip not ready after card, continuing", clip.id);
+        diagLog(`card-wait timeout clip=${clip.id} readyState=${v.readyState}`);
+      }
+      stopCardHoldTicker();
+      continueFromCardHold(true);
+    }, 50);
+    return true;
+  }
+
   /**
    * #150/#184: end a card hold — fired by the autoplay ticker when it elapses, or by the
    * click handlers when the user manually skips ahead. If more cards remain in the run
    * (#184), hold the next one. Otherwise promote into the pending clip (music resumes
    * from where it already is — it was never paused) or cleanly end playback.
    */
-  function continueFromCardHold() {
+  function continueFromCardHold(waited = false) {
+    // A click on a card that is already waiting changes nothing (and must not restart the limit).
+    if (!waited && cardWaitingRef.current && cardHoldTickerRef.current !== null) return;
     stopCardHoldTicker();
-    setCardHoldElapsedMs(0);
     // #184: still cards queued in this run — hold the next, don't promote yet.
     const run = pendingCardRunRef.current;
     if (run.length > 0) {
       pendingCardRunRef.current = run.slice(1);
+      setCardHoldElapsedMs(0);
       holdCard(run[0]);
       return;
     }
+    if (!waited && waitForCardTarget()) return; // #305
+    cardWaitingRef.current = false;
+    setCardHoldElapsedMs(0);
     const pendingIdx = pendingCardAdvanceIdxRef.current;
     setCardHold(null);
     pendingCardAdvanceIdxRef.current = null;
@@ -1517,6 +1591,8 @@ export default function Sound() {
       setIsFilmPlaying(false);
       setIsFilmPaused(true);
     } else {
+      // #305: paused while waiting for the next clip: wait again, music stays silent until it shows.
+      if (cardWaitingRef.current) { continueFromCardHold(); return; }
       filmPlayingRef.current = true;
       musicAudioRef.current?.play().catch(() => {});
       setIsFilmPlaying(true);
@@ -1542,7 +1618,7 @@ export default function Sound() {
     setIsFilmPaused(false);
     filmPlayIdxRef.current = 0;
     // Do NOT call setSlotVisible("none") here — leave the last frame visible in the active slot.
-    // startFilmPlayback resets activeFilmSlotRef and slotGenRef when restarting.
+    // startFilmPlayback resets activeFilmSlotRef (and retires in-flight loads) when restarting.
     setFilmPlayIdx(0);
     // #174: leave the sequence clock where playback stopped (≈ totalMs on a
     // natural end) so the strip needle + progress bar stay at the end frame,
@@ -1612,6 +1688,10 @@ export default function Sound() {
       // resuming from 10s in, not from the card's own position).
       filmVideoARef.current?.pause();
       filmVideoBRef.current?.pause();
+      // #305: loads still in flight belong to where playback was; they must not reveal or move a slot.
+      slotGenRef.current.a++;
+      slotGenRef.current.b++;
+      pendingGateSlotRef.current = null;
 
       const runFromHere: PlacedCard[] = [];
       let nextClipIdx = clips.length; // trailing end-card sentinel
@@ -1635,6 +1715,7 @@ export default function Sound() {
       // not always from the card's start.
       lastCardFaceRef.current = { color: card.color, text: card.text, subtitle: card.subtitle };
       setCardHold({ filmMs: cardStartMs, color: card.color, text: card.text, subtitle: card.subtitle });
+      setCardHoldElapsedMs(Math.max(0, clamped - cardStartMs)); // #300: not the card's start for one tick
       startCardHoldTicker(Math.max(0, clamped - cardStartMs), cardStartMs);
       return;
     }
@@ -1665,7 +1746,8 @@ export default function Sound() {
       hasPlayedRef.current = true;
       filmPlayingRef.current = true;
       activeFilmSlotRef.current = "a";
-      slotGenRef.current = { a: 0, b: 0 };
+      slotGenRef.current.a++; // #305
+      slotGenRef.current.b++;
       setIsFilmPlaying(true);
       setIsFilmPaused(false);
       // Load into slot A with seek target; music play/position is handled by syncMusic above
@@ -2227,14 +2309,14 @@ export default function Sound() {
                 </div>
               )}
               {cardHold && (
-                <div
+                <div data-testid="film-card-hold"
                   className="absolute inset-0 flex items-center justify-center z-20 cursor-pointer"
                   style={{
                     background: cardHold.color,
                     // #197: dissolve in over the clip tail that is still playing underneath
                     animation: cardHold.fadeInMs ? `rc-card-fade-in ${cardHold.fadeInMs}ms linear both` : undefined,
                   }}
-                  onClick={continueFromCardHold}
+                  onClick={() => continueFromCardHold()}
                 >
                   {(cardHold.text || cardHold.subtitle) && (
                     <div className="flex flex-col items-center gap-2 px-8 select-none">

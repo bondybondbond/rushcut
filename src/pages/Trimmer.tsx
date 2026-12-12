@@ -29,6 +29,7 @@ import {
 } from "@/utils/sequenceClock";
 import { getRenderPref } from "@/utils/renderStore";
 import { runSlotFade, rampVolumeDown, fadeKindFor } from "@/utils/filmCrossfade";
+import { slotReady, slotStale, primeSlot, CARD_WAIT_MAX_MS } from "@/utils/filmSlot";
 import { projectCache } from "@/utils/projectCache";
 
 // U5c (Issue #2): fire-and-forget freeze-diagnostic trace. Appends to
@@ -102,6 +103,7 @@ export default function Trimmer() {
   // pause/resume is a normal toggle); false when set by a manual seek onto a card region
   // (B-lite park — pressing play just skips straight to the next clip, no countdown).
   const cardHoldAutoplayRef = useRef(false);
+  const cardWaitingRef = useRef(false); // #305: the card is over, the next clip is still loading
   const filmModeRef = useRef(false);
   const filmPlayIdxRef = useRef(0);
   const inFilmRef = useRef<Clip[]>([]);
@@ -808,7 +810,9 @@ export default function Trimmer() {
           setIsPlaying(false);
         } else {
           setIsPlaying(true);
-          startCardHoldTicker(cardHoldElapsedMs, cardHold.filmMs);
+          // #305: paused while waiting for the next clip: wait again, never replay the card.
+          if (cardWaitingRef.current) continueFromCardHold();
+          else startCardHoldTicker(cardHoldElapsedMs, cardHold.filmMs);
         }
         return;
       }
@@ -1115,7 +1119,8 @@ export default function Trimmer() {
     v.src = src;
     // Listener BEFORE load() — cached files fire loadedmetadata synchronously
     v.addEventListener("loadedmetadata", () => {
-      if (!filmModeRef.current) return;
+      // #305: a superseded load leaves this listener behind; it must not move the newer source.
+      if (!filmModeRef.current || slotGenRef.current[slot] !== thisGen) return;
       // Add seeked listener BEFORE setting currentTime so it catches synchronous fires
       v.addEventListener("seeked", activate, { once: true });
       v.currentTime = seekMs / 1000;
@@ -1235,9 +1240,11 @@ export default function Trimmer() {
     // preloaded slot's generation still reflected whatever was last loaded via
     // loadIntoSlot/crossSeekToClip, breaking the handleFilmSlotError double-fire guard.
     slotGenRef.current[slot]++;
+    const thisGen = slotGenRef.current[slot];
     stampSlot(v, filmClip);
     v.src = src;
     v.addEventListener("loadedmetadata", () => {
+      if (slotGenRef.current[slot] !== thisGen) return; // #305
       v.currentTime = (filmClip.in_ms ?? 0) / 1000;
     }, { once: true });
     v.load();
@@ -1259,12 +1266,14 @@ export default function Trimmer() {
     // #197: the preloaded slot may hold a different clip (a fade cancelled by a pause/seek skipped
     // its after-next preload). Load the right one cold instead of playing the stale element.
     const nextClipForSlot = inFilmRef.current[nextIdx];
-    if (nextV && nextClipForSlot && nextV.dataset.clipId !== nextClipForSlot.id) {
+    if (nextV && nextClipForSlot && slotStale(nextV, nextClipForSlot)) {
       const oldV = getFilmVideo(activeFilmSlotRef.current);
       // Flip the active slot first: the old element's native 'pause' event would otherwise read as
       // the user pausing and flip isPlaying false until the cold load starts playing again.
       activeFilmSlotRef.current = nextSlot;
       oldV?.pause();
+      // #305: after a card never leave the old clip showing while this one loads.
+      if (fromCard) setSlotVisible("none");
       loadIntoSlot(nextIdx, nextSlot);
       return;
     }
@@ -1343,6 +1352,8 @@ export default function Trimmer() {
    * needle position forward and fires continueFromCardHold once CARD_DUR_MS is reached.
    */
   function startCardHoldTicker(fromMs: number, baseFilmMs: number) {
+    cardWaitingRef.current = false;
+    primeCardTarget(); // #305
     cardHoldStartAtRef.current = performance.now() - fromMs;
     // #190: this card's own length (depends on how many crossfades touch it).
     // #197: hold for the card's RULER width (not its full played length): the next clip starts
@@ -1426,23 +1437,66 @@ export default function Trimmer() {
     startCardHoldTicker(0, filmMs);
   }
 
+  /** #305: load the clip that follows the card into the hidden slot, while the card covers it. */
+  function primeCardTarget() {
+    const idx = pendingCardAdvanceIdxRef.current;
+    const clip = idx === null ? undefined : inFilmRef.current[idx];
+    if (idx === null || !clip) return;
+    const slot: "a" | "b" = activeFilmSlotRef.current === "a" ? "b" : "a";
+    const v = getFilmVideo(slot);
+    if (v) primeSlot(v, clip, () => preloadIntoSlot(idx, slot));
+  }
+
+  /**
+   * #305: the card is over but the next clip is not loaded yet. Keep the card up (needle parked) until
+   * it is, for at most CARD_WAIT_MAX_MS. The wait lives in the card ticker ref, so pause / seek / stop
+   * cancel it like the card itself. Returns false when there is nothing to wait for.
+   */
+  function waitForCardTarget(): boolean {
+    const idx = pendingCardAdvanceIdxRef.current;
+    const clip = idx === null ? undefined : inFilmRef.current[idx];
+    const v = getFilmVideo(activeFilmSlotRef.current === "a" ? "b" : "a");
+    if (!clip || !v || slotReady(v, clip)) return false;
+    primeCardTarget();
+    cardWaitingRef.current = true; // a pause keeps this set, so resume waits again
+    const startedAt = performance.now();
+    cardHoldAutoplayRef.current = true; // the pause button pauses the wait, like the card
+    setIsPlaying(true);
+    cardHoldTickerRef.current = setInterval(() => {
+      const ready = slotReady(v, clip);
+      if (!ready && performance.now() - startedAt < CARD_WAIT_MAX_MS) return;
+      if (!ready) {
+        console.warn("[trimmer] next clip not ready after card, continuing", clip.id);
+        diagLog(`card-wait timeout clip=${clip.id} readyState=${v.readyState}`);
+      }
+      stopCardHoldTicker();
+      continueFromCardHold(true);
+    }, 50);
+    return true;
+  }
+
   /**
    * #150/#184: end a card hold — fired by the autoplay ticker when it elapses, or by
    * togglePlay when the user manually skips ahead from a B-lite manual-seek park.
    * If more cards remain in the current run (#184), hold the next one instead of
    * promoting. Otherwise promote into the pending clip or cleanly end film mode.
    */
-  function continueFromCardHold() {
+  function continueFromCardHold(waited = false) {
+    // A click on a card that is already waiting changes nothing (and must not restart the limit).
+    if (!waited && cardWaitingRef.current && cardHoldTickerRef.current !== null) return;
     stopCardHoldTicker();
-    setCardHoldElapsedMs(0);
     // #184: still cards queued in this run — hold the next, don't promote yet.
     const run = pendingCardRunRef.current;
     if (run.length > 0 && cardHoldAutoplayRef.current) {
       pendingCardRunRef.current = run.slice(1);
+      setCardHoldElapsedMs(0);
       holdCard(run[0]);
       return;
     }
     pendingCardRunRef.current = [];
+    if (!waited && waitForCardTarget()) return; // #305
+    cardWaitingRef.current = false;
+    setCardHoldElapsedMs(0);
     const pendingIdx = pendingCardAdvanceIdxRef.current;
     setCardHold(null);
     pendingCardAdvanceIdxRef.current = null;
@@ -1734,7 +1788,10 @@ export default function Trimmer() {
       pendingCardAdvanceIdxRef.current = nextClipIdx;
       pendingCardRunRef.current = runFromHere.slice(1);
       stopCardHoldTicker();
-      setCardHoldElapsedMs(0);
+      // #305: loads still in flight belong to where playback was; they must not reveal or move a slot.
+      slotGenRef.current.a++;
+      slotGenRef.current.b++;
+      setCardHoldElapsedMs(Math.max(0, filmMs - hit.filmStartMs)); // #300: not the card's start for one tick
       lastCardFaceRef.current = { color: hit.card.color, text: hit.card.text, subtitle: hit.card.subtitle };
       setCardHold({ filmMs: hit.filmStartMs, color: hit.card.color, text: hit.card.text, subtitle: hit.card.subtitle });
       startCardHoldTicker(Math.max(0, filmMs - hit.filmStartMs), hit.filmStartMs);
@@ -1754,6 +1811,8 @@ export default function Trimmer() {
       setCardHoldElapsedMs(0);
       cardHoldAutoplayRef.current = false; // manual seek — B-lite park, no countdown
       setCardHold({ filmMs, color: hit.card.color, text: hit.card.text, subtitle: hit.card.subtitle });
+      cardWaitingRef.current = false;
+      primeCardTarget(); // #305: parked on a card; have the next clip ready for play
       return;
     }
 
