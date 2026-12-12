@@ -9,10 +9,13 @@ const IN_TOL_SEC = 0.1;
 export const CARD_WAIT_MAX_MS = 2000;
 
 const inSec = (clip: SlotClip) => (clip.in_ms ?? 0) / 1000;
+// An element that raised a media error is dead until it is loaded again, whatever it still reports.
+const failed = (v: HTMLVideoElement) => v.dataset.errored === "1";
 
 /** The element can be shown right now: right clip, on its first frame, decoded. */
 export function slotReady(v: HTMLVideoElement, clip: SlotClip): boolean {
   return (
+    !failed(v) &&
     v.dataset.clipId === clip.id &&
     v.readyState >= 2 &&
     !v.seeking &&
@@ -22,14 +25,14 @@ export function slotReady(v: HTMLVideoElement, clip: SlotClip): boolean {
 
 /** A preloaded element that must not be played as is: another clip, or parked somewhere else. */
 export function slotStale(v: HTMLVideoElement, clip: SlotClip): boolean {
-  if (v.dataset.clipId !== clip.id) return true;
+  if (failed(v) || v.dataset.clipId !== clip.id) return true;
   return v.paused && !v.seeking && v.readyState >= 1 && Math.abs(v.currentTime - inSec(clip)) > IN_TOL_SEC;
 }
 
 /** Get a hidden element ready for `clip`; `preload` loads it from scratch when seeking is not enough. */
 export function primeSlot(v: HTMLVideoElement, clip: SlotClip, preload: () => void): void {
   if (slotReady(v, clip)) return;
-  if (v.dataset.clipId === clip.id && v.readyState >= 1) {
+  if (!failed(v) && v.dataset.clipId === clip.id && v.readyState >= 1) {
     v.pause();
     v.currentTime = inSec(clip);
     return;

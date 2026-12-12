@@ -1199,9 +1199,9 @@ export default function Trimmer() {
       if (srcUrl !== convertFileSrc(filmClip.proxy_path ?? filmClip.local_path)) newV.dataset.usingSource = "1";
       newV.src = srcUrl;
       newV.addEventListener("loadedmetadata", () => {
-        if (!isCurrent()) return;
+        if (gen !== thisGen || !isCurrent()) return; // #305: a newer load owns this element
         newV.addEventListener("seeked", () => {
-          if (!isCurrent()) return;
+          if (gen !== thisGen || !isCurrent()) return; // #305: a newer load owns this element
           newV.muted = true; // suppress audio during rVFC frame-detect phase
           gateFrameRevealThen(newV, targetSlot, gen, seekMs / 1000, () => gen === thisGen && isCurrent(), reveal);
           // Paused while the load was in flight: keep the gate's own play() from running the clip.
