@@ -15,6 +15,8 @@
  *           of 4500 ms (#284: short clips on the render's batch boundaries are positions 3, 6, 9, ...).
  * --fades   also set the film's opening and closing fade (dip to black) in Arrange (#291).
  * --keep    leave the QA root (DB, proxies, logs, excerpts) for a post-mortem.
+ * --reexport (#309) after the export: wsl --shutdown, change only the music, export again; the
+ *           re-export must reuse the saved picture (cache HIT) and finish in seconds.
  *
  * Exit code: 0 PASS or WARN, 1 on any FAIL, a run error, or a missing verdict. No retries.
  * Run from PowerShell, with cwd = the repo root. Never while a real render is in progress.
@@ -86,6 +88,7 @@ const env = {
   RC_ACCEPT_RUNID: runId,
   RC_ACCEPT_KEEP: keep ? "1" : "",
   RC_ACCEPT_FADES: arg("fades") !== undefined ? "1" : "",
+  RC_ACCEPT_REEXPORT: arg("reexport") !== undefined ? "1" : "",
 };
 
 const logFd = fs.openSync(path.join(out, "wdio.log"), "w");
@@ -126,15 +129,9 @@ child.on("exit", (code) => {
   let verdict: { status?: string; exitCode?: number; cacheOwnership?: { ok: boolean; file: string; reason: string } } | null = null;
   try { verdict = JSON.parse(fs.readFileSync(path.join(out, "verdict.json"), "utf8")); } catch { /* none */ }
 
-  // Render-cache cleanup: ONLY a file the spec proved this run created (see the spec's ownership rule).
-  let cacheNote = "no render-cache entry to remove";
+  // #309: the render cache lives beside the QA DB inside the QA root, so it goes with the QA root.
   const own = verdict?.cacheOwnership;
-  if (own?.ok && /^[0-9a-f]{8,32}\.mp4$/.test(own.file)) {
-    const r = wsl(["rm", "-f", `/tmp/rushcut-render-cache/${own.file}`]);
-    cacheNote = r.status === 0 ? `removed this run's own cache entry ${own.file}` : `cache removal failed (exit ${r.status})`;
-  } else if (own) {
-    cacheNote = `cache entry left untouched: ${own.reason}`;
-  }
+  const cacheNote = own?.ok ? `cache entry ${own.file}: ${own.reason}` : own ? `no cache entry of this run: ${own.reason}` : "no cache result";
 
   redactWdioLog();
 

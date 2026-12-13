@@ -7,7 +7,7 @@
  * This proves the CHECKER can fail. It does not prove production emits these lines; the report
  * labels each row's proof level for that reason.
  */
-import { evaluate, exitCodeFor, readProxyTag, redact, renderReport, type AcceptanceInput, type Row } from "./acceptanceChecks";
+import { evaluate, evaluateReexport, exitCodeFor, readProxyTag, redact, renderReport, type AcceptanceInput, type ReexportInput, type Row } from "./acceptanceChecks";
 
 const START = Date.parse("2026-11-19T10:00:00Z");
 
@@ -134,6 +134,37 @@ say(readProxyTag("nothing here") === null, "readProxyTag returns null when absen
   const red = redact(logged, "C:\\rcqa\\r1", ["D:\\Family 2026\\raw"]);
   say(!/SomeOne/.test(red) && !/Family/.test(red) && red.includes("<HOME>") && red.includes("<QA>") && !red.includes("C:\\\\rcqa"),
     "JSON-escaped (doubled-backslash) paths are redacted too (the wdio.log case)");
+}
+
+// #309: music-only re-export after a WSL restart
+{
+  const DIR = "/mnt/c/rcqa/r1/data/render-cache";
+  const goodRe = (): ReexportInput => ({
+    firstLog: `[INFO] [cache] sig=abc123 (shuffle_between=False) dir=${DIR} code=f00d\n[INFO] [cache] MISS abc123\n[INFO] [cache] wrote abc123.mp4 (300.0 MB) in 2.1s`,
+    firstAnalysis: "music=0,render_cache=miss,cache_write=written",
+    expectedCacheDirWsl: DIR, cacheFileAfterShutdown: true, bootBefore: "b1", bootAfter: "b2",
+    secondLog: `[INFO] [cache] sig=abc123 (shuffle_between=False) dir=${DIR} code=f00d\n[INFO] [cache] HIT abc123 -> abc123.mp4`,
+    secondAnalysis: "music=1,render_cache=hit",
+    firstOutput: { durationS: 80.0, hasAudio: true }, secondOutput: { durationS: 80.1, hasAudio: true }, wallS: 12,
+  });
+  const rows = evaluateReexport(goodRe());
+  say(rows.every((r) => r.status === "PASS"), `re-export happy fixture: all rows PASS (${rows.map((r) => r.id + ":" + r.status).join(" ")})`);
+  const reMut: Array<[string, string, (i: ReexportInput) => void]> = [
+    ["cache in WSL /tmp (the #309 bug)", "cache_persisted", (i) => { i.firstLog = i.firstLog!.replace(DIR, "/tmp/rushcut-render-cache"); }],
+    ["cache file gone after shutdown", "cache_persisted", (i) => { i.cacheFileAfterShutdown = false; }],
+    ["cache write skipped", "cache_persisted", (i) => { i.firstAnalysis = i.firstAnalysis!.replace("written", "skip_floor"); }],
+    ["WSL never restarted", "wsl_restarted", (i) => { i.bootAfter = "b1"; }],
+    ["re-export missed the cache", "reexport_hit", (i) => { i.secondLog = i.secondLog!.replace("HIT abc123 -> abc123.mp4", "MISS abc123"); i.secondAnalysis = "music=1,render_cache=miss"; }],
+    ["re-export hit a different picture", "reexport_hit", (i) => { i.secondLog = i.secondLog!.replace("HIT abc123", "HIT ffff99"); }],
+    ["music not applied", "reexport_music", (i) => { i.secondAnalysis = "music=0,render_cache=hit"; }],
+    ["picture length changed", "reexport_music", (i) => { i.secondOutput = { durationS: 70, hasAudio: true }; }],
+    ["re-export took a full render's time", "reexport_time", (i) => { i.wallS = 300; }],
+  ];
+  for (const [name, id, apply] of reMut) {
+    const f = goodRe(); apply(f);
+    const r = evaluateReexport(f);
+    say(byId(r, id).status === "FAIL" && r.filter((x) => x.status === "FAIL").length === 1, `re-export doctored '${name}' fails exactly ${id}`);
+  }
 }
 
 console.log(failures === 0 ? "\nALL SELFTESTS PASSED" : `\n${failures} SELFTEST FAILURE(S)`);

@@ -19,8 +19,8 @@ import { spawnSync } from "child_process";
 import { trackTestProject } from "./helpers/testProjects";
 import { changedSince, loadSnapshot, snapshotReal } from "./helpers/realLocations";
 import {
-  evaluate, exitCodeFor, readProxyTag, redact, renderReport, worstStatus,
-  type AcceptanceInput, type ProxyProbe,
+  evaluate, evaluateReexport, exitCodeFor, readProxyTag, redact, renderReport, worstStatus,
+  type AcceptanceInput, type ProxyProbe, type ReexportInput,
 } from "./helpers/acceptanceChecks";
 
 const invoke = <T,>(cmd: string, args?: Record<string, unknown>) =>
@@ -37,6 +37,7 @@ const ENV = {
   runId: process.env.RC_ACCEPT_RUNID ?? "run",
   keep: process.env.RC_ACCEPT_KEEP === "1",
   fades: process.env.RC_ACCEPT_FADES === "1",   // #291: opening + closing dip to black
+  reexport: process.env.RC_ACCEPT_REEXPORT === "1",   // #309: wsl --shutdown, music-only re-export, expect a cache HIT
 };
 // Set by wdio.qa.conf.ts before() AFTER this module loads, so they are read inside the test.
 let QA_ROOT = "";
@@ -117,7 +118,27 @@ describe("#237 reusable acceptance run", function () {
 
     const realTimingBefore = realTimingLogStat();   // #289 negative check: this run must not touch the live log
     const realBefore = loadSnapshot(path.join(QA_ROOT, "real-before.json"));   // null => not checkable (reported as WARN)
-    const wslCacheBefore = (WSL(["ls", "-1", "/tmp/rushcut-render-cache"]).stdout ?? "").split(/\r?\n/).filter(Boolean);
+    // #309: the render cache lives beside the QA DB (inside the QA root), not in WSL /tmp.
+    const qaCacheDir = path.join(process.env.QA_DATA_DIR ?? "", "render-cache");
+    const listCache = () => { try { return fs.readdirSync(qaCacheDir).filter((f) => f.endsWith(".mp4")); } catch { return [] as string[]; } };
+    const cacheBefore = listCache();
+    const logDir = path.join(QA_TEMP, "rushcut");
+    const jobLogs = () => { try { return fs.readdirSync(logDir).filter((f) => /^pipeline-[0-9a-f-]{36}\.log$/.test(f)); } catch { return [] as string[]; } };
+    const outputOf = async (id: string) => {
+      const job = await invoke<any>("get_job_cmd", { jobId: id });
+      const p = job.local_output_path;
+      if (!p || !fs.existsSync(p)) return { job, out: null as null | { durationS: number; hasAudio: boolean } };
+      const j = ffprobeJson(p, ["-show_entries", "stream=codec_type", "-show_entries", "format=duration"]);
+      return { job, out: { durationS: Number(j?.format?.duration ?? 0), hasAudio: (j?.streams ?? []).some((s: any) => s.codec_type === "audio") } };
+    };
+    let firstLogName = "";                 // the first export's job log (a re-export adds a second one)
+    let firstTimingRows: Array<Record<string, unknown>> | null = null;
+    let reexportStarted = false;
+    const re: ReexportInput = {
+      firstLog: null, firstAnalysis: null, expectedCacheDirWsl: "", cacheFileAfterShutdown: null,
+      bootBefore: null, bootAfter: null, secondLog: null, secondAnalysis: null,
+      firstOutput: null, secondOutput: null, wallS: null,
+    };
     const foreign = (process.env.QA_FOREIGN_RUSHCUT ?? "0") !== "0";
 
     try {
@@ -307,19 +328,83 @@ describe("#237 reusable acceptance run", function () {
           return false;
         }, { timeout: 11 * 60_000, interval: 3000, timeoutMsg: "render did not finish within 11 minutes" });
         state.wallRenderS = (Date.now() - clickAt) / 1000;
+        // Freeze the first export's evidence before any re-export adds a second job.
+        const l = jobLogs();
+        if (l.length === 1) firstLogName = l[0];
+        try {
+          const tl = fs.readFileSync(path.join(process.env.QA_DATA_DIR ?? "", "render-timing-log.jsonl"), "utf8").split(/\r?\n/).filter(Boolean);
+          firstTimingRows = [];
+          for (const x of tl) { try { const o = JSON.parse(x); if (o && typeof o === "object") firstTimingRows.push(o); } catch { /* torn */ } }
+        } catch { firstTimingRows = []; }
       });
+
+      // ---- #309 re-export: shut WSL down, change only the music, export again -------------
+      if (ENV.reexport) {
+        await phase("reexport", 12 * 60_000, async () => {
+          reexportStarted = true;
+          if (!firstLogName) throw new Error("re-export: the first export left no single job log");
+          const firstId = firstLogName.slice("pipeline-".length, -".log".length);
+          re.firstLog = fs.readFileSync(path.join(logDir, firstLogName), "utf8");
+          const first = await outputOf(firstId);
+          re.firstAnalysis = first.job.analysis_summary ?? null;
+          re.firstOutput = first.out;
+          re.expectedCacheDirWsl = "/mnt/" + qaCacheDir[0].toLowerCase() + qaCacheDir.slice(2).replace(/\\/g, "/");
+          const wrote = (re.firstLog.match(/\[cache\] wrote ([0-9a-f]+\.mp4)/) ?? [])[1] ?? "";
+          re.bootBefore = (WSL(["cat", "/proc/sys/kernel/random/boot_id"]).stdout ?? "").trim() || null;
+          const sd = spawnSync("wsl", ["--shutdown"], { encoding: "utf8" });
+          if (sd.status !== 0) throw new Error(`wsl --shutdown failed (exit ${sd.status})`);
+          re.cacheFileAfterShutdown = !!wrote && fs.existsSync(path.join(qaCacheDir, wrote));
+          // Music only: switch to a library track on the Sound screen (real UI).
+          await $('[data-testid="tab-sound"]').click();
+          await browser.waitUntil(async () => (await browser.getUrl()).includes("/sound/"), { timeout: 10_000, interval: 200 });
+          const lib = await $('[data-testid="chip-source-library"]');
+          await lib.waitForExist({ timeout: 10_000 });
+          await lib.click();
+          const mood = await $('[data-testid="chip-mood-upbeat"]');
+          await mood.waitForExist({ timeout: 10_000 });
+          await mood.click();
+          await $('[data-testid="tab-render"]').click();
+          await browser.waitUntil(async () => (await browser.getUrl()).includes("/render/"), { timeout: 10_000, interval: 200 });
+          const again = await $('[data-testid="btn-render-new"]');
+          await again.waitForExist({ timeout: 20_000 });
+          await again.click();
+          const btn = await $('[data-testid="btn-render-film"]');
+          await btn.waitForExist({ timeout: 20_000 });
+          const resChip = await $(`[data-testid="chip-res-${ENV.res}"]`);
+          if (await resChip.isExisting()) await resChip.click();
+          await browser.waitUntil(async () => await btn.isEnabled(), { timeout: 15_000, interval: 200, timeoutMsg: "re-export: Render button stayed disabled" });
+          const clickAt = Date.now();
+          await btn.click();
+          await browser.waitUntil(async () => {
+            if (await $('[data-testid="render-done"]').isExisting()) return true;
+            const failed = await browser.execute(() => /something went wrong|render failed|error/i.test(document.body.textContent ?? "") && !document.querySelector('[data-testid="progress-bar"]'));
+            if (failed) throw new Error("re-export: the Render screen shows an error state");
+            return false;
+          }, { timeout: 11 * 60_000, interval: 1000, timeoutMsg: "re-export did not finish within 11 minutes" });
+          re.wallS = (Date.now() - clickAt) / 1000;
+          re.bootAfter = (WSL(["cat", "/proc/sys/kernel/random/boot_id"]).stdout ?? "").trim() || null;
+          const second = jobLogs().filter((f) => f !== firstLogName);
+          if (second.length !== 1) throw new Error(`re-export: expected one new job log, found ${second.length}`);
+          const secondId = second[0].slice("pipeline-".length, -".log".length);
+          re.secondLog = fs.readFileSync(path.join(logDir, second[0]), "utf8");
+          const s = await outputOf(secondId);
+          re.secondAnalysis = s.job.analysis_summary ?? null;
+          re.secondOutput = s.out;
+          fs.writeFileSync(path.join(ENV.out, "logs", "pipeline-reexport.log"), redactAll(re.secondLog));
+        });
+      }
     } catch (e) {
       phaseError = e as Error;
     }
 
     // ---- harvest (always, even after a failure: the evidence is what we are here for) -------
     try {
-      const logDir = path.join(QA_TEMP, "rushcut");
-      let logs: string[] = [];
-      try { logs = fs.readdirSync(logDir).filter((f) => /^pipeline-[0-9a-f-]{36}\.log$/.test(f)); } catch { /* none */ }
-      if (logs.length === 1) {
-        jobId = logs[0].slice("pipeline-".length, -".log".length);
-        const lp = path.join(logDir, logs[0]);
+      const logs = jobLogs();
+      // #309: with a re-export there are two job logs; every row below judges the FIRST export.
+      const mine = firstLogName ? [firstLogName] : logs;
+      if (mine.length === 1) {
+        jobId = mine[0].slice("pipeline-".length, -".log".length);
+        const lp = path.join(logDir, mine[0]);
         state.jobLog = fs.readFileSync(lp, "utf8");
         state.jobLogMtimeMs = fs.statSync(lp).mtimeMs;
         try {
@@ -334,7 +419,8 @@ describe("#237 reusable acceptance run", function () {
       }
       state.jobId = jobId;
       const qaTimingLog = path.join(process.env.QA_DATA_DIR ?? "", "render-timing-log.jsonl");
-      try {
+      if (firstTimingRows) state.timingRows = firstTimingRows;   // #309: rows as they stood after the first export
+      else try {
         // #289: the log lives beside the QA DB, not in the QA temp. Malformed lines are skipped.
         const tl = fs.readFileSync(qaTimingLog, "utf8").split(/\r?\n/).filter(Boolean);
         state.timingRows = [];
@@ -348,7 +434,7 @@ describe("#237 reusable acceptance run", function () {
         qaProxiesLanded: fs.existsSync(proxyDir) && fs.readdirSync(proxyDir).some((f) => f.endsWith(".mp4")),
         // #289: "temp/logs landed" = job log + proxy-bg.log in the QA temp, the timing log in the QA DATA dir,
         // and NO timing log in the QA temp.
-        qaTempLanded: fs.existsSync(qaTimingLog) && logs.length === 1 && fs.existsSync(path.join(logDir, "proxy-bg.log"))
+        qaTempLanded: fs.existsSync(qaTimingLog) && (reexportStarted ? !!firstLogName && logs.includes(firstLogName) && logs.length <= 2 : logs.length === 1) && fs.existsSync(path.join(logDir, "proxy-bg.log"))
           && !fs.existsSync(path.join(logDir, "render-timing-log.jsonl")),
         // null = not checkable: WSL stat failed, or another rushcut.exe was alive (it may legitimately append).
         realTimingLogUnchanged: (() => {
@@ -359,20 +445,19 @@ describe("#237 reusable acceptance run", function () {
         realNewFiles: foreign || !realBefore ? null : changed.map((p) => redactAll(p)),
       };
 
-      // render-cache ownership: only a file this run provably created may ever be removed
+      // render-cache entry (#309: beside the QA DB, inside the QA root, removed with it)
       const sigLine = (state.jobLog ?? "").split(/\r?\n/).filter((l) => /\[cache\] sig=/.test(l));
       const wroteLine = (state.jobLog ?? "").split(/\r?\n/).filter((l) => /\[cache\] wrote [0-9a-f]+\.mp4/.test(l));
       const missLine = (state.jobLog ?? "").split(/\r?\n/).filter((l) => /\[cache\] MISS /.test(l));
       if (sigLine.length === 1 && wroteLine.length === 1 && missLine.length === 1) {
         const sig = (sigLine[0].match(/sig=([0-9a-f]+)/) ?? [])[1] ?? "";
         const file = `${sig}.mp4`;
-        const after = (WSL(["ls", "-1", "/tmp/rushcut-render-cache"]).stdout ?? "").split(/\r?\n/).filter(Boolean);
-        const mt = Number((WSL(["stat", "-c", "%Y", `/tmp/rushcut-render-cache/${file}`]).stdout ?? "").trim()) * 1000;
+        const fp = path.join(qaCacheDir, file);
+        const size = fs.existsSync(fp) ? fs.statSync(fp).size : 0;
         if (!sig || !wroteLine[0].includes(file)) cacheOwnership = { ok: false, file, reason: "log lines disagree about the cache file" };
-        else if (wslCacheBefore.includes(file)) cacheOwnership = { ok: false, file, reason: "the file existed before this run" };
-        else if (!after.includes(file)) cacheOwnership = { ok: false, file, reason: "the file is not present after the run" };
-        else if (!(mt >= runStartMs - 2000)) cacheOwnership = { ok: false, file, reason: "the file's mtime is older than the run start" };
-        else cacheOwnership = { ok: true, file, reason: "created by this run (absent before, MISS + wrote in this job's log, newer than run start)" };
+        else if (cacheBefore.includes(file)) cacheOwnership = { ok: false, file, reason: "the file existed before this run" };
+        else if (!size) cacheOwnership = { ok: false, file, reason: "the file is not in the QA render-cache folder after the run" };
+        else cacheOwnership = { ok: true, file, reason: `written by this run beside the QA DB (${(size / 1048576).toFixed(1)} MB)` };
       } else {
         cacheOwnership = { ok: false, file: "", reason: "this run's cache lines were not exactly one sig/MISS/wrote" };
       }
@@ -394,6 +479,7 @@ describe("#237 reusable acceptance run", function () {
       ...state,
     } as AcceptanceInput;
     const rows = evaluate(input);
+    if (ENV.reexport) rows.push(...evaluateReexport(re));
     const deep = (v: unknown): unknown => typeof v === "string" ? redactAll(v) : Array.isArray(v) ? v.map(deep)
       : v && typeof v === "object" ? Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, deep(x)])) : v;
     const header: Record<string, string> = {
@@ -403,8 +489,9 @@ describe("#237 reusable acceptance run", function () {
       "Short cuts": ENV.short || "none",
       "Negative control": ENV.brk ? `--break ${ENV.brk}` : "none",
       "Phases": phases.map((p) => `${p.name} ${p.seconds}s${p.ok ? "" : " FAILED: " + p.error}`).join("; "),
-      "Render-cache entry": `${cacheOwnership.file || "none"} (${cacheOwnership.ok ? "owned by this run, safe to remove" : "NOT removed: " + cacheOwnership.reason})`,
-      "Disclosed side effect": "the render cache is shared across all renders; this run's cache write also triggers the app's own prune there (keeps 20 entries, 7 days), so an old cached film of the owner's may be dropped (one slower re-render, never data loss)",
+      "Render-cache entry": `${cacheOwnership.file || "none"} (${cacheOwnership.ok ? cacheOwnership.reason : "not found: " + cacheOwnership.reason})`,
+      "Re-export": ENV.reexport ? "wsl --shutdown, music-only change (library 'upbeat'), export again (rows cache_persisted .. reexport_time)" : "not requested",
+      "Disclosed side effect": ENV.reexport ? "wsl --shutdown stops every WSL process on this PC (the runner refuses to start while a real render is running)" : "none: the render cache lives in the QA root (#309)",
     };
     if (phaseError) header["Run error"] = phaseError.message;
     const md = renderReport(rows, header, QA_ROOT, [ENV.clips]);

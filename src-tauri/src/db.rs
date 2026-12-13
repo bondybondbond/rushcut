@@ -130,15 +130,36 @@ fn timing_log_path_for(db: &std::path::Path) -> std::path::PathBuf {
         .join("render-timing-log.jsonl")
 }
 
+/// #309: the render cache (saved clean picture for music-only re-exports) lives beside the
+/// DB so it survives a WSL restart (it used to fall back to WSL /tmp because USERPROFILE is
+/// not forwarded into the WSL spawn). Same contract as timing_log_path(): path only, the
+/// pipeline creates the directory; RUSHCUT_DATA_DIR isolates the QA instance's cache.
+pub fn render_cache_dir() -> std::path::PathBuf {
+    render_cache_dir_for(&db_path())
+}
+
+fn render_cache_dir_for(db: &std::path::Path) -> std::path::PathBuf {
+    db.parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default()
+        .join("render-cache")
+}
+
 #[cfg(test)]
 mod timing_log_tests {
-    use super::timing_log_path_for;
+    use super::{render_cache_dir_for, timing_log_path_for};
     use std::path::PathBuf;
 
     #[test]
     fn log_sits_beside_the_db() {
         let p = timing_log_path_for(&PathBuf::from("X:\\data\\rushcut.db"));
         assert_eq!(p, PathBuf::from("X:\\data").join("render-timing-log.jsonl"));
+    }
+
+    #[test]
+    fn render_cache_sits_beside_the_db() {
+        let p = render_cache_dir_for(&PathBuf::from("X:\\data\\rushcut.db"));
+        assert_eq!(p, PathBuf::from("X:\\data").join("render-cache"));
     }
 }
 

@@ -1,5 +1,5 @@
 ﻿"""
-pipeline/render_cache.py -- DaVinci-style render cache (#19 / Batch V4.1).
+pipeline/render_cache.py -- DaVinci-style render cache (#19 / Batch V4.1, persistent since #309).
 
 Caches the "clean merged intermediate": the fully rendered timeline
 (video + transitions + zoom + cards + clean clip audio) BEFORE music and
@@ -8,54 +8,117 @@ re-applies that cheap layer on top of the cache instead of re-encoding the
 whole timeline.
 
 The cache is keyed by signature() over every input that affects the
-intermediate (clip trim/order/zoom/volume, transitions, cards, resolution,
-fps). Music settings (mood/volume/custom track/fade/loop) are deliberately
-NOT part of the signature -- they are the cheap layer applied on top.
+intermediate (clip identity/trim/order/zoom/volume, transitions + the shuffle
+pool, cards, resolution, fps) plus a fingerprint of the pipeline's own code and
+bundled fonts. Music settings (mood/volume/custom track/fade/loop) are
+deliberately NOT part of the signature -- they are the cheap layer applied on top.
 
-Python-only proof (Batch V4.1): the cache dir is self-derived here; there is
-no Rust manifest wiring or DB column yet. prune() bounds the dir because no
-Rust vacuum backstop exists during the proof period.
+#309: the store lives beside the DB (Rust passes `render_cache_dir` in the
+manifest; run.py -> config -> configure()), so it survives a WSL restart. It
+used to fall back to WSL /tmp because USERPROFILE is not forwarded into the WSL
+spawn. Storage is bounded automatically: entry count, age, a total-size cap and
+a free-space floor on the disk that holds it. Every cache failure is a miss or a
+skipped write -- never a failed export.
 """
 
+import functools
 import hashlib
 import json
 import logging
 import os
 import shutil
 import time
+import uuid
 from pathlib import Path
 
-from .proxy import is_valid_proxy
+from .proxy import is_valid_proxy, win_to_wsl
+from .transitions import _SHUFFLE_POOL
 
 log = logging.getLogger(__name__)
 
-# Bump when the intermediate's semantics change (e.g. loudnorm placement or
-# canvas math) so stale entries from an older pipeline are never reused.
-# 2: #152 (per-card entrance animation) was implemented then reverted -- the
-# short-lived _CACHE_VER=2 + `animation` signature field wrote cache entries
-# during that work; the bump is retained so those entries are orphaned rather
-# than risking a stale hit. The signature payload no longer carries `animation`.
-_CACHE_VER = 10  # #286: squeezev left the shuffle pool (9 = #295, 8 = #291, 7 = #232, 6 = #284)
+# Bump for picture-affecting changes the code fingerprint cannot see (an ffmpeg
+# upgrade, a changed system library). Pipeline source and bundled fonts are
+# covered automatically by code_fingerprint() since #309.
+_CACHE_VER = 11  # 11 = #309 persistent store + wider signature (10 = #286, 9 = #295, 8 = #291, 7 = #232, 6 = #284)
 
 _PRUNE_KEEP = 20
 _PRUNE_MAX_AGE_DAYS = 7
+_MAX_TOTAL_BYTES = 10 * 1024 ** 3      # the store never holds more than this
+_MIN_FREE_BYTES = 20 * 1024 ** 3       # never take the disk below this (owner floor)
+_WRITE_MARGIN_BYTES = 512 * 1024 ** 2  # headroom for other writers during the copy
+_STALE_TMP_SECS = 6 * 3600             # a .tmp older than this is a dead writer's leftover
+
+_PIPELINE_DIR = Path(__file__).resolve().parent
+_FONTS_DIR = _PIPELINE_DIR.parent / "fonts"
+
+_configured_dir: "Path | None" = None
+
+
+def configure(path: "str | None") -> None:
+    """Point the cache at the manifest's render_cache_dir (#309). None -> legacy fallback."""
+    global _configured_dir
+    _configured_dir = Path(path) if path else None
+    if _configured_dir is None:
+        log.warning("[cache] render_cache_dir missing from manifest; using a fallback dir "
+                    "(the cache will not survive a WSL restart)")
 
 
 def cache_dir() -> Path:
-    """Persistent render-cache dir on NTFS (sibling of proxies/).
-
-    USERPROFILE-derived /mnt/c/... path (mirrors _resolve_render_work_dir in
-    render.py) so the os.replace() in write() stays within one filesystem.
-    Falls back to /tmp in test envs without USERPROFILE.
-    """
-    userprofile = os.environ.get("USERPROFILE")
-    if userprofile:
-        user = Path(userprofile).name
-        d = Path(f"/mnt/c/Users/{user}/AppData/Roaming/rushcut/render-cache")
+    """The cache dir. Never raises: an unusable dir just makes every lookup a miss."""
+    if _configured_dir is not None:
+        d = _configured_dir
     else:
-        d = Path("/tmp/rushcut-render-cache")
-    d.mkdir(parents=True, exist_ok=True)
+        userprofile = os.environ.get("USERPROFILE")
+        if userprofile:
+            d = Path(f"/mnt/c/Users/{Path(userprofile).name}/AppData/Roaming/rushcut/render-cache")
+        else:
+            d = Path("/tmp/rushcut-render-cache")
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        log.warning("[cache] cannot create %s: %s", d, e)
     return d
+
+
+def _fingerprint_files(pipeline_dir: Path, fonts_dir: Path) -> str:
+    """Hash of the export code and bundled fonts: relative name + raw bytes, sorted.
+
+    Test files (_test_*) and __pycache__ are excluded; any other change to a pipeline
+    module or a font changes the signature, so an old picture is never reused after an
+    export-code change (a hand-bumped _CACHE_VER had already been forgotten once).
+    """
+    h = hashlib.sha1()
+    files = sorted(p for p in pipeline_dir.glob("*.py") if not p.name.startswith("_test_"))
+    if fonts_dir.is_dir():
+        files += sorted(p for p in fonts_dir.iterdir() if p.is_file())
+    for p in files:
+        h.update(f"{p.parent.name}/{p.name}".encode("utf-8") + b"\0")
+        h.update(p.read_bytes() + b"\0")
+    return h.hexdigest()[:16]
+
+
+@functools.lru_cache(maxsize=None)
+def code_fingerprint() -> str:
+    try:
+        return _fingerprint_files(_PIPELINE_DIR, _FONTS_DIR)
+    except Exception as e:
+        # Unknown code identity: a value that never matches, so the cache cannot serve a
+        # picture from different code.
+        log.warning("[cache] code fingerprint failed (%s); cache disabled for this render", e)
+        return "unknown-" + uuid.uuid4().hex
+
+
+def _source_identity(local_path: str):
+    """(size, whole-second mtime) of the source clip, or None if it cannot be read.
+
+    A different file copied to the same path (cameras reuse names like DJI_0001) must
+    not reuse the old picture.
+    """
+    try:
+        st = os.stat(win_to_wsl(local_path or ""))
+        return [st.st_size, int(st.st_mtime)]
+    except Exception:
+        return None
 
 
 def signature(clips, config, output_resolution, mode, target_fps_raw) -> str:
@@ -78,6 +141,7 @@ def signature(clips, config, output_resolution, mode, target_fps_raw) -> str:
     clip_sig = [
         {
             "path": (c.get("local_path") or "").lower(),
+            "src": _source_identity(c.get("local_path") or ""),
             "in_ms": c.get("in_ms"),
             "out_ms": c.get("out_ms"),
             "zoom_mode": c.get("zoom_mode") or "none",
@@ -87,22 +151,22 @@ def signature(clips, config, output_resolution, mode, target_fps_raw) -> str:
         }
         for c in clips
     ]
+    shuffle = bool(config.get("shuffle_between", False))
     payload = {
         "ver": _CACHE_VER,
+        "code": code_fingerprint(),
         "mode": mode,
         "resolution": output_resolution,
         "fps": str(target_fps_raw),
         "transition": config.get("transition", "none"),
         "opening_transition": config.get("opening_transition", "none"),
         "closing_transition": config.get("closing_transition", "none"),
-        "shuffle_between": bool(config.get("shuffle_between", False)),
+        "shuffle_between": shuffle,
+        # The shuffle order is seeded from this signature (#83), so pool + signature fix
+        # the sequence; the pool itself must be in the key (#286 removed a member).
+        "shuffle_pool": list(_SHUFFLE_POOL) if shuffle else None,
         "silence_removal": bool(config.get("silence_removal", False)),
         "zoom": bool(config.get("zoom", False)),
-        # #148: positioned card list replaces the 5 flat intro/outro keys. Note:
-        # this changes the signature shape, so any pre-existing cached
-        # render-cache/*.mp4 becomes an unreachable cache-miss going forward --
-        # expected, harmless (one extra full re-render per previously-cached
-        # project), not a bug.
         "cards": [
             {
                 "text": (c.get("text") or "").strip(),
@@ -130,80 +194,213 @@ def is_valid(path: Path) -> bool:
     atom and is unplayable, so delegate the real check to is_valid_proxy (the
     same ffprobe -show_format gate proxies use).
     """
-    return path.exists() and is_valid_proxy(str(path))
-
-
-def write(clean_output: Path, sig: str) -> Path:
-    """Atomically publish the clean intermediate into the cache; return its path.
-
-    The .tmp is written INSIDE the cache dir so os.replace() stays within one
-    filesystem. clean_output lives in tmpfs (/tmp) or the NTFS work dir; a
-    shutil.move()/os.rename() from there across to /mnt/c/ would raise
-    OSError: Invalid cross-device link. shutil.copy2 (a real copy) is safe
-    across filesystems; the atomic swap is the in-dir os.replace().
-
-    On any failure the cache is simply not populated -- returns clean_output so
-    the caller proceeds normally.
-    """
-    dst = cache_path(sig)
-    tmp = dst.with_suffix(".tmp.mp4")
     try:
-        shutil.copy2(str(clean_output), str(tmp))   # copy: safe across filesystems
-        os.replace(str(tmp), str(dst))              # atomic: same NTFS dir
-        log.info("[cache] wrote %s (%.1f MB)", dst.name, dst.stat().st_size / 1048576)
+        return path.exists() and is_valid_proxy(str(path))
+    except Exception:
+        return False
+
+
+def _touch(path: Path) -> None:
+    """Mark an entry as recently used (eviction is least-recently-used by mtime)."""
+    try:
+        os.utime(str(path), None)
     except Exception as e:
-        log.warning("[cache] write failed for %s: %s", sig, e)
+        log.info("[cache] touch skipped for %s (%s)", path.name, e)
+
+
+def copy_hit(cache_file: Path, dst: Path) -> "Path | None":
+    """Copy a cached picture into the job dir; None on any failure (the caller renders normally)."""
+    try:
+        shutil.copy2(str(cache_file), str(dst))
+    except Exception as e:
+        log.warning("[cache] hit copy failed for %s (%s); rendering normally", cache_file.name, e)
         try:
-            if tmp.exists():
-                tmp.unlink()
+            if dst.exists():
+                dst.unlink()
         except Exception:
             pass
-        return clean_output
-    prune(skip=dst.name)
+        return None
+    _touch(cache_file)
     return dst
 
 
-def prune(keep: int = _PRUNE_KEEP, max_age_days: int = _PRUNE_MAX_AGE_DAYS,
-          skip: "str | None" = None) -> None:
-    """Bound the cache dir. Runs on every write (no Rust vacuum backstop yet).
+def _free_bytes(d: Path) -> int:
+    return shutil.disk_usage(str(d)).free
 
-    Two combined bounds: delete entries older than max_age_days, then if still
-    over `keep`, drop oldest-mtime first. Never raises (a file locked by a
-    concurrent render must not crash the prune), never deletes the just-written
-    `skip` file, and ignores in-flight .tmp files from other renders.
+
+def _scan(d: Path, skip: "set[str]"):
+    """(entries, tmp_bytes): entries = [(path, mtime, size)] of published *.mp4, oldest first.
+
+    Removes stale .tmp leftovers of dead writers; live .tmp files count toward the store size.
+    """
+    entries, tmp_bytes = [], 0
+    now = time.time()
+    for p in d.glob("*.mp4"):
+        try:
+            st = p.stat()
+        except Exception:
+            continue
+        if ".tmp." in p.name:
+            if now - st.st_mtime > _STALE_TMP_SECS:
+                _safe_unlink(p)
+            else:
+                tmp_bytes += st.st_size
+            continue
+        if p.name in skip:
+            continue
+        entries.append((p, st.st_mtime, st.st_size))
+    entries.sort(key=lambda t: t[1])
+    return entries, tmp_bytes
+
+
+def _make_room(d: Path, need: int, skip: "set[str]", max_total: int, min_free: int,
+               margin: int, free_fn) -> "str | None":
+    """Evict least-recently-used entries until `need` bytes fit under the cap and above the
+    floor. Returns None when it fits, else "skip_cap" / "skip_floor". Never raises."""
+    try:
+        entries, tmp_bytes = _scan(d, skip)
+    except Exception as e:
+        log.warning("[cache] scan failed (%s)", e)
+        return "skip_floor"
+    fixed_bytes = tmp_bytes  # bytes that stay: live .tmp files, skipped and undeletable entries
+    for name in skip:
+        try:
+            fixed_bytes += (d / name).stat().st_size
+        except Exception:
+            pass
+    # If emptying the whole store still could not make it fit, evict nothing.
+    try:
+        free0 = free_fn(d)
+    except Exception as e:
+        log.warning("[cache] free-space check failed (%s)", e)
+        return "skip_floor"
+    evictable = sum(s for _, _, s in entries)
+    if need and fixed_bytes + need > max_total:
+        return "skip_cap"
+    if need and free0 + evictable - need - margin < min_free:
+        return "skip_floor"
+    while True:
+        total = sum(s for _, _, s in entries) + fixed_bytes
+        try:
+            free = free_fn(d)
+        except Exception as e:
+            log.warning("[cache] free-space check failed (%s)", e)
+            return "skip_floor"
+        fits_cap = total + need <= max_total
+        fits_floor = free - need - margin >= min_free
+        if fits_cap and fits_floor:
+            return None
+        if not entries:
+            return "skip_cap" if not fits_cap else "skip_floor"
+        p, _, size = entries.pop(0)
+        if _safe_unlink(p):
+            log.info("[cache] evicted %s (%.1f MB) to make room", p.name, size / 1048576)
+        else:
+            fixed_bytes += size
+
+
+def write(clean_output: Path, sig: str, *, max_total: int = _MAX_TOTAL_BYTES,
+          min_free: int = _MIN_FREE_BYTES, margin: int = _WRITE_MARGIN_BYTES,
+          free_fn=_free_bytes) -> str:
+    """Publish the clean intermediate into the cache. Returns what happened:
+
+    "written", "exists" (a valid entry for this signature is already there, e.g. the
+    other app instance published it first), "skip_cap" / "skip_floor" (it cannot fit;
+    logged), or "error". Never raises; the caller's export goes on either way.
+
+    The .tmp is uniquely named per writer and lives INSIDE the cache dir, so two writers
+    never collide and os.replace() stays within one filesystem (a move from WSL tmpfs to
+    /mnt/c would raise Invalid cross-device link). An existing valid entry is never
+    replaced.
+    """
+    tmp = None
+    try:
+        d = cache_dir()
+        if not d.is_dir():
+            log.warning("[cache] cache folder %s is not usable; not saving", d)
+            return "error"
+        dst = d / f"{sig}.mp4"
+        if is_valid(dst):
+            _touch(dst)
+            log.info("[cache] %s already cached", dst.name)
+            return "exists"
+        if dst.exists():                      # damaged entry: remove it so it can be rewritten
+            log.warning("[cache] %s is not a valid video; replacing it", dst.name)
+            _safe_unlink(dst)
+        size = clean_output.stat().st_size
+        reason = _make_room(d, size, {dst.name}, max_total, min_free, margin, free_fn)
+        if reason:
+            log.warning("[cache] skip %s (%.1f MB): %s (cap %.1f GB, floor %.1f GB free)",
+                        dst.name, size / 1048576, reason, max_total / 1024 ** 3, min_free / 1024 ** 3)
+            return reason
+        tmp = d / f"{sig}.{os.getpid()}-{uuid.uuid4().hex[:8]}.tmp.mp4"
+        t0 = time.time()
+        shutil.copy2(str(clean_output), str(tmp))
+        # Publish without ever replacing: link() fails if another writer got there first.
+        try:
+            os.link(str(tmp), str(dst))
+        except FileExistsError:               # another writer won the race: keep theirs
+            _safe_unlink(tmp)
+            return "exists"
+        except OSError as e:                  # no hard links on this filesystem
+            log.info("[cache] link unavailable (%s); publishing with replace", e)
+            if dst.exists():
+                _safe_unlink(tmp)
+                return "exists"
+            os.replace(str(tmp), str(dst))
+        else:
+            _safe_unlink(tmp)
+        tmp = None
+        if dst.stat().st_size != size:
+            log.warning("[cache] %s size mismatch after publish; removing", dst.name)
+            _safe_unlink(dst)
+            return "error"
+        _touch(dst)  # copy2 kept the render's mtime; "last used" is now
+        log.info("[cache] wrote %s (%.1f MB) in %.1fs", dst.name, size / 1048576, time.time() - t0)
+    except Exception as e:
+        log.warning("[cache] write failed for %s: %s", sig, e)
+        if tmp is not None:
+            _safe_unlink(tmp)
+        return "error"
+    prune(skip=dst.name, max_total=max_total, min_free=min_free, free_fn=free_fn)
+    return "written"
+
+
+def prune(keep: int = _PRUNE_KEEP, max_age_days: int = _PRUNE_MAX_AGE_DAYS,
+          skip: "str | None" = None, max_total: int = _MAX_TOTAL_BYTES,
+          min_free: int = _MIN_FREE_BYTES, free_fn=_free_bytes) -> None:
+    """Bound the cache dir. Runs after every write. Never raises.
+
+    Deletes entries not used for max_age_days, then keeps at most `keep` (least recently
+    used go first), then evicts until the store is under the cap and the disk above the
+    floor. Never deletes the just-written `skip` file; a delete that fails (file held
+    open elsewhere) is skipped and retried next time.
     """
     try:
         d = cache_dir()
-        entries = []
-        for p in d.glob("*.mp4"):
-            if ".tmp." in p.name:       # in-flight write from another render
-                continue
-            if skip and p.name == skip:
-                continue
-            try:
-                entries.append((p, p.stat().st_mtime))
-            except Exception:
-                continue
+        entries, _ = _scan(d, {skip} if skip else set())
     except Exception:
         return
-
     cutoff = time.time() - max_age_days * 86400
     survivors = []
-    for p, mtime in entries:
+    for p, mtime, size in entries:
         if mtime < cutoff:
             _safe_unlink(p)
         else:
-            survivors.append((p, mtime))
+            survivors.append((p, mtime, size))
+    while len(survivors) > keep:
+        p, _, _ = survivors.pop(0)
+        _safe_unlink(p)
+    _make_room(d, 0, {skip} if skip else set(), max_total, min_free, 0, free_fn)
 
-    if len(survivors) > keep:
-        survivors.sort(key=lambda t: t[1])  # oldest first
-        for p, _ in survivors[: len(survivors) - keep]:
-            _safe_unlink(p)
 
-
-def _safe_unlink(p: Path) -> None:
+def _safe_unlink(p: Path) -> bool:
     try:
         p.unlink()
         log.info("[cache] pruned %s", p.name)
+        return True
+    except FileNotFoundError:
+        return True
     except Exception as e:
         log.info("[cache] prune skip %s (%s)", p.name, e)
+        return False

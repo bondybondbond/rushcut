@@ -63,8 +63,8 @@ _TRANSITION_MAP = {
 # real footage; user preferred plain Crossfade. No longer in _TRANSITION_MAP -- do not re-add
 # without a new product decision.
 # Note: "zoomin" excluded -- FFmpeg zoomin zooms to a pixel band; too extreme. Re-add when fixed.
-# SYNC: keep in sync with SHUFFLE_POOL in src/pages/Arrange.tsx (different names). Guard: pipeline/_test_transition_list.py. A pool change needs a
-# render_cache._CACHE_VER bump: the cache signature does not hold the pool.
+# SYNC: keep in sync with SHUFFLE_POOL in src/pages/Arrange.tsx (different names). Guard: pipeline/_test_transition_list.py. The render-cache
+# signature holds this pool (#309), so a pool change invalidates saved pictures without a _CACHE_VER bump.
 # A new member must also pass pipeline/_test_win_ffmpeg_transitions.py (#282): the 4K encode
 # runs on the Windows ffmpeg.exe, and its xfade=squeezev crashed it (0xC0000005).
 _SHUFFLE_POOL = ["fade", "fadeblack", "wipeleft", "wipedown", "hrslice"]

@@ -1992,6 +1992,9 @@ async fn start_job(
         // #289: durable timing log beside the DB (RUSHCUT_DATA_DIR-aware). Path only: Rust
         // never creates the directory; run.py mkdirs it (WSL writes the real path).
         "timing_log_path": win_to_wsl(&db::timing_log_path().to_string_lossy()),
+        // #309: persistent render cache beside the DB (survives a WSL restart). Path only;
+        // the pipeline creates it.
+        "render_cache_dir": win_to_wsl(&db::render_cache_dir().to_string_lossy()),
         // Batch Q: full Windows path to ffmpeg.exe for Python's h264_amf encode path.
         "win_ffmpeg_path": resolve_win_ffmpeg_path(),
         "clips": included_clips.iter().map(|c| {

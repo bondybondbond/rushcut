@@ -783,11 +783,19 @@ def run_pipeline(
     # #83: shuffle's xfade RNG is seeded from this same cache_sig (not job.id),
     # so shuffle_between renders are now reproducible across identical
     # clip-set+settings and can safely hit the cache like any other render.
+    # #309: persistent store beside the DB (manifest render_cache_dir), survives a WSL restart.
+    render_cache.configure(config.get("render_cache_dir"))
     cache_sig = render_cache.signature(clips, config, output_resolution, mode, target_fps_raw)
-    log.info("[cache] sig=%s (shuffle_between=%s)", cache_sig, config.get("shuffle_between", False))
+    log.info("[cache] sig=%s (shuffle_between=%s) dir=%s code=%s", cache_sig,
+             config.get("shuffle_between", False), render_cache.cache_dir(),
+             render_cache.code_fingerprint())
     use_cache = mode == "final"
-    if use_cache and render_cache.is_valid(render_cache.cache_path(cache_sig)):
-        cache_file = render_cache.cache_path(cache_sig)
+    cache_file = render_cache.cache_path(cache_sig)
+    # #309: a cache failure (copy error, file vanished) falls through to a normal render.
+    hit_copy = None
+    if use_cache and render_cache.is_valid(cache_file):
+        hit_copy = render_cache.copy_hit(cache_file, render_work / "render.mp4")
+    if hit_copy is not None:
         log.info("[cache] HIT %s -> %s", cache_sig, cache_file.name)
         print("TIMING:cache=hit", flush=True)
         # #12: normalise_active defaults True here -- precision doesn't matter for a
@@ -799,12 +807,9 @@ def run_pipeline(
         active_stage_keys = _active_stage_keys(False, False, False, False)
         report_stage("Preparing clips")
         report(checkpoints["render"])
-        # Copy the cached clean intermediate into the job tmp dir, then apply the
-        # cheap music/loudnorm layer on top -- Steps 1-5 are skipped entirely.
-        # #86: output lives on NTFS render_work (AMF write target consistency).
-        output = render_work / "render.mp4"
-        shutil.copy2(str(cache_file), str(output))  # /mnt/c -> tmpfs copy is safe
-        output = _apply_audio_treatment(output, checkpoints)
+        # The cached clean intermediate is already copied into render_work (NTFS, #86);
+        # apply the cheap music/loudnorm layer on top -- Steps 1-5 are skipped entirely.
+        output = _apply_audio_treatment(hit_copy, checkpoints)
         log.info("[render] Pipeline complete (cache hit): %s", output)
         try:
             total_s = time.time() - t_wall_start
@@ -830,6 +835,7 @@ def run_pipeline(
             )
         return output
     cache_status = "miss" if use_cache else "off"
+    cache_write = "off"
     if use_cache:
         log.info("[cache] MISS %s", cache_sig)
     print(f"TIMING:cache={cache_status}", flush=True)
@@ -1906,8 +1912,10 @@ def run_pipeline(
     # V4.1: Step 5 output is the clean, treatment-free intermediate. Publish it to
     # the render cache (miss path) BEFORE the music/loudnorm layer is applied, so a
     # later re-render that only changes music can reuse it.
+    # #309: cache_write says what happened (written / exists / skip_cap / skip_floor /
+    # error) so a slow re-export can be explained from ANALYSIS alone.
     if use_cache:
-        render_cache.write(output, cache_sig)
+        cache_write = render_cache.write(output, cache_sig)
 
     # 6. Music + loudnorm -- the cheap, cache-on-top layer (shared with cache hit).
     t0 = time.time()
@@ -1987,6 +1995,7 @@ def run_pipeline(
             f",encoder={encoder_name}"
             f",amf_fallback={1 if amf_fallback_flag[0] else 0}"
             f",render_cache={cache_status}"
+            f",cache_write={cache_write}"
             f",opening_transition_on={1 if has_open else 0}"
             f",closing_transition_on={1 if has_close else 0}"
             f",boundary_reencode_s={boundary_reencode_s[0]:.1f}"

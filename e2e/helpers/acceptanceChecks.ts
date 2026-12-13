@@ -260,6 +260,79 @@ export function evaluate(i: AcceptanceInput): Row[] {
   return rows;
 }
 
+/** #309: a music-only re-export after a full WSL shutdown must reuse the saved picture. */
+export interface ReexportInput {
+  /** The first export's job log and analysis (the one that wrote the cache). */
+  firstLog: string | null;
+  firstAnalysis: string | null;
+  /** The QA data dir's render-cache folder in WSL form (/mnt/c/rcqa/<run>/data/render-cache). */
+  expectedCacheDirWsl: string;
+  /** The cache file was on disk after `wsl --shutdown`, before the re-export started. */
+  cacheFileAfterShutdown: boolean | null;
+  /** WSL boot ids read before the shutdown and after the re-export (differ = WSL really restarted). */
+  bootBefore: string | null;
+  bootAfter: string | null;
+  secondLog: string | null;
+  secondAnalysis: string | null;
+  firstOutput: { durationS: number; hasAudio: boolean } | null;
+  secondOutput: { durationS: number; hasAudio: boolean } | null;
+  /** Click on Render to the done screen, seconds. */
+  wallS: number | null;
+}
+
+export function evaluateReexport(i: ReexportInput): Row[] {
+  const rows: Row[] = [];
+  const A1 = parseAnalysis(i.firstAnalysis);
+  const A2 = parseAnalysis(i.secondAnalysis);
+  const sigs = lines(i.firstLog, /\[cache\] sig=/);
+  const sig = sigs.length === 1 ? (sigs[0].match(/sig=([0-9a-f]+)/) ?? [])[1] ?? "" : "";
+  const dir = sigs.length === 1 ? (sigs[0].match(/ dir=(\S+)/) ?? [])[1] ?? "" : "";
+  const wrote = lines(i.firstLog, /\[cache\] wrote [0-9a-f]+\.mp4/);
+
+  {
+    const ok = !!sig && dir === i.expectedCacheDirWsl && wrote.length === 1 && wrote[0].includes(`${sig}.mp4`)
+      && A1?.cache_write === "written" && i.cacheFileAfterShutdown === true;
+    rows.push(row("cache_persisted", "Saved picture written beside the DB and still there after WSL shut down",
+      `one sig line with dir=${i.expectedCacheDirWsl}, one 'wrote <sig>.mp4', cache_write=written, file present after wsl --shutdown`,
+      `sig=${sig || "missing"}, dir=${dir || "missing"}, wrote lines=${wrote.length}, cache_write=${A1?.cache_write ?? "missing"}, file after shutdown=${i.cacheFileAfterShutdown}`,
+      ok ? "PASS" : "FAIL", P_LIVE_FIX, [...sigs, ...wrote].join("\n")));
+  }
+  {
+    const ok = !!i.bootBefore && !!i.bootAfter && i.bootBefore !== i.bootAfter;
+    rows.push(row("wsl_restarted", "WSL really restarted between the two exports",
+      "different WSL boot id before the shutdown and after the re-export",
+      `before=${i.bootBefore ?? "missing"}, after=${i.bootAfter ?? "missing"}`,
+      ok ? "PASS" : "FAIL", P_LIVE_FIX));
+  }
+  {
+    const hit = lines(i.secondLog, /\[cache\] HIT /);
+    const miss = lines(i.secondLog, /\[cache\] MISS /);
+    const hitSig = hit.length === 1 ? (hit[0].match(/\[cache\] HIT ([0-9a-f]+)/) ?? [])[1] ?? "" : "";
+    const ok = !!sig && hitSig === sig && miss.length === 0 && A2?.render_cache === "hit";
+    rows.push(row("reexport_hit", "Music-only re-export reused the saved picture (cache HIT)",
+      `exactly one '[cache] HIT ${sig || "<sig>"}', no MISS, render_cache=hit`,
+      `HIT lines=${hit.length}${hitSig && hitSig !== sig ? ` (sig ${hitSig})` : ""}, MISS lines=${miss.length}, render_cache=${A2?.render_cache ?? "missing"}`,
+      ok ? "PASS" : "FAIL", P_LIVE_FIX, [...hit, ...miss].join("\n")));
+  }
+  {
+    const d1 = i.firstOutput?.durationS, d2 = i.secondOutput?.durationS;
+    const ok = A1?.music === "0" && A2?.music === "1" && !!i.secondOutput?.hasAudio
+      && d1 !== undefined && d2 !== undefined && Math.abs(d1 - d2) <= 1;
+    rows.push(row("reexport_music", "The re-export carries the new music and the same picture length",
+      "music=0 then music=1, the new film has audio, durations within 1 s",
+      `music ${A1?.music ?? "?"} -> ${A2?.music ?? "?"}, audio=${i.secondOutput?.hasAudio ?? "?"}, duration ${d1 ?? "?"} s -> ${d2 ?? "?"} s`,
+      ok ? "PASS" : "FAIL", P_LIVE_FIX));
+  }
+  {
+    const s = i.wallS;
+    const st: Status = s === null ? "FAIL" : s <= 60 ? "PASS" : s <= 120 ? "WARN" : "FAIL";
+    rows.push(row("reexport_time", "Re-export time, click Render to done",
+      "<= 60 s PASS, <= 120 s WARN, > 120 s FAIL (a full export of this project takes minutes)",
+      s === null ? "not measured" : `${s.toFixed(1)} s`, st, P_LIVE));
+  }
+  return rows;
+}
+
 export function worstStatus(rows: Row[]): Status {
   if (rows.some((r) => r.status === "FAIL")) return "FAIL";
   if (rows.some((r) => r.status === "WARN")) return "WARN";

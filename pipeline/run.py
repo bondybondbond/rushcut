@@ -292,6 +292,9 @@ def main() -> None:
             # #86: NTFS scratch base so AMF (Windows ffmpeg.exe) output targets are
             # real /mnt/c paths, not /tmp -> \\wsl.localhost UNC (Permission denied).
             "ntfs_tmp_base": ntfs_tmp_base,
+            # #309: persistent render-cache dir beside the DB (Rust-resolved WSL path,
+            # RUSHCUT_DATA_DIR-aware). None -> render_cache falls back to /tmp with a warning.
+            "render_cache_dir": manifest.get("render_cache_dir") or None,
         },
     }
 
