@@ -1278,6 +1278,7 @@ export default function Trimmer() {
     // loadIntoSlot/crossSeekToClip, breaking the handleFilmSlotError double-fire guard.
     slotGenRef.current[slot]++;
     const thisGen = slotGenRef.current[slot];
+    diagLog(`preload idx=${idx} slot=${slot} gen=${thisGen}`);
     stampSlot(v, filmClip);
     v.src = src;
     v.addEventListener("loadedmetadata", () => {
@@ -1827,6 +1828,10 @@ export default function Trimmer() {
   }
 
   function seekFilmTo(filmMs: number, forcePlay = false) {
+    // #318: is the entry load still unrevealed? Read before the token is cleared below. No 5 s cap here
+    // (unlike filmEntryLoadPending): a slow first load must still be cancelled by a later seek.
+    const entryTok = filmEntryLoadRef.current;
+    const entrySlot = entryTok && filmModeRef.current && slotGenRef.current[entryTok.slot] === entryTok.gen ? entryTok.slot : null;
     filmEntryLoadRef.current = null; // #315: a seek supersedes the entry load and owns play intent
     diagLog(`film-seek filmMs=${filmMs} playing=${isPlaying}`);
     // #150: forcePlay lets a caller (the end-of-film restart-from-beginning fix in
@@ -1912,8 +1917,15 @@ export default function Trimmer() {
     const seekToMs = (clips_[i].in_ms ?? 0) + offsetInClip;
     filmModeRef.current = true;
     isSeekingRef.current = true;
+    if (entrySlot) {
+      // #318: the entry load is still in flight. Cancel it (generation bump) so it cannot reveal
+      // clip 0 over this seek, nor preload into the slot this seek loads into. Its slot was never
+      // revealed, so even a click on clip 0 takes the cross-slot load below.
+      slotGenRef.current[entrySlot]++;
+      diagLog(`318 seek-cancels-entry slot=${entrySlot} idx=${i}`);
+    }
 
-    if (filmPlayIdxRef.current === i && activeFilmSlotRef.current && getFilmVideo(activeFilmSlotRef.current)?.dataset.errored !== "1") {
+    if (!entrySlot && filmPlayIdxRef.current === i && activeFilmSlotRef.current && getFilmVideo(activeFilmSlotRef.current)?.dataset.errored !== "1") {
       // Same clip — just seek within it; onSeeked resets isSeekingRef.
       const v = getFilmVideo(activeFilmSlotRef.current);
       if (v) {

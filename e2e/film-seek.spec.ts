@@ -706,7 +706,7 @@ describe("#278 seek during playback (film timeline)", () => {
       await browser.execute(() => { (window as unknown as { __rcDelayOff?: () => void }).__rcDelayOff?.(); });
     }
     /** Fresh Trim mount, delay installed, Film clicked, Play pressed `pressAfterMs` later (still loading). */
-    async function enterFilmAndPress(kind: Delay, delayMs: number, pressAfterMs: number) {
+    async function enterFilmAndPress(kind: Delay, delayMs: number, pressAfterMs: number, press = true) {
       await gotoRoute(project!.id, "sound");
       await gotoRoute(project!.id, "trimmer");
       const fb = await $('[data-testid="trim-viewmode-film"]');
@@ -717,7 +717,7 @@ describe("#278 seek during playback (film timeline)", () => {
       await fb.click();
       await browser.pause(pressAfterMs);
       await mark("play");
-      await pressPlayPause("trimmer");
+      if (press) await pressPlayPause("trimmer");
     }
     afterEach(async function () {
       const errs = await browser.execute(() => {
@@ -771,8 +771,8 @@ describe("#278 seek during playback (film timeline)", () => {
       expect(last.film).toBeLessThan(800);
     });
 
-    // #318: fails before and after #315 (pre-existing: the seek target never plays). Enable with the #318 fix.
-    it.skip("a seek during the first load takes over; the entry load does not reveal over it", async () => {
+    // #318: a click during the first load must play from the click; the entry load must not reveal or preload over it.
+    it("a seek during the first load takes over; the entry load does not reveal over it", async () => {
       await enterFilmAndPress("seeked", 1500, 300);
       await browser.pause(200);
       await mark("click");
@@ -787,6 +787,73 @@ describe("#278 seek during playback (film timeline)", () => {
       const tClick = markT(rec, "click");
       const over = a.rows.filter((r) => r.t > tClick + 1000 && r.clip === project!.cuts[0]);
       expect(over.length).toBe(0);
+      try { await pressPlayPause("trimmer"); } catch { /* ignore */ }
+    });
+
+    // #318: same, without Play: the click must end paused at the click with the clicked clip's frame, never clip 0.
+    it("#318 a paused seek during the first load shows the clicked clip, not clip 0", async () => {
+      await enterFilmAndPress("seeked", 1500, 300, false);
+      await browser.pause(200);
+      await mark("click");
+      await clickFrac(0.5);
+      await browser.pause(4000);
+      const rec = await readRec();
+      const a = analyseSeek(rec, "click");
+      const last = a.rows[a.rows.length - 1];
+      console.log(`[318] paused-seek: target=${a.target} end=${last.film} clip=${last.clip} paused=${last.paused} playing=${last.playingVideos}`);
+      expect(last.paused).toBe(true);
+      expect(last.playingVideos).toBe(0);
+      expect(Math.abs(last.film - a.target)).toBeLessThanOrEqual(300);
+      expect(last.clip).not.toBe("-");
+      expect(last.clip).not.toBe(project!.cuts[0]);
+      const tClick = markT(rec, "click");
+      const over = a.rows.filter((r) => r.t > tClick + 1000 && r.onScreen.includes(project!.cuts[0]));
+      expect(over.length).toBe(0);
+    });
+
+    // #318 review: a first load slower than 5 s (cold proxy, 4K source) is still cancelled by a click after 5 s.
+    // Paused on purpose: the hook also slows the seek's own load past the 6 s play-handover watchdog.
+    it("#318 a click after 5 s of a slow first load still takes over", async () => {
+      await enterFilmAndPress("seeked", 7000, 300, false);
+      await browser.pause(5300);
+      await mark("click");
+      await clickFrac(0.5);
+      await browser.pause(9500);
+      const rec = await readRec();
+      const a = analyseSeek(rec, "click");
+      const last = a.rows[a.rows.length - 1];
+      const clickAfter = markT(rec, "click") - markT(rec, "film");
+      console.log(`[318] slow-entry-seek: clickAfter=${clickAfter.toFixed(0)}ms target=${a.target} end=${last.film} clip=${last.clip} paused=${last.paused}`);
+      // the click must really land after the 5 s mark and inside the 7 s slowed first load
+      expect(clickAfter).toBeGreaterThan(5000);
+      expect(clickAfter).toBeLessThan(6500);
+      expect(last.paused).toBe(true);
+      expect(Math.abs(last.film - a.target)).toBeLessThanOrEqual(300);
+      expect(last.clip).not.toBe("-");
+      expect(last.clip).not.toBe(project!.cuts[0]);
+      const tClick = markT(rec, "click");
+      const over = a.rows.filter((r) => r.t > tClick + 1000 && r.onScreen.includes(project!.cuts[0]));
+      expect(over.length).toBe(0);
+    });
+
+    // #318: a click on clip 0 itself during the first load (the clip that is loading) plays from the click.
+    it("#318 a seek into clip 0 during the first load plays from the click", async () => {
+      await enterFilmAndPress("seeked", 1500, 300);
+      await browser.pause(200);
+      await mark("click");
+      await clickFrac(0.05);
+      await browser.pause(5000);
+      const rec = await readRec();
+      const a = analyseSeek(rec, "click");
+      const last = a.rows[a.rows.length - 1];
+      const start = a.rows.find((r) => r.clip === project!.cuts[0] && !r.paused);
+      console.log(`[318] clip0-seek: target=${a.target} end=${last.film} paused=${last.paused} startMedia=${start?.mediaMs} startFilm=${start?.film}`);
+      expect(a.target).toBeGreaterThan(800); // the click really moved into clip 0, away from its start
+      expect(last.paused).toBe(false);
+      expect(last.film).toBeGreaterThan(a.target + 1500);
+      // playback starts at the click, not at clip 0's in-point (cuts start at in_ms=500)
+      expect(start).toBeTruthy();
+      expect(Math.abs(start!.mediaMs - (500 + a.target))).toBeLessThanOrEqual(400);
       try { await pressPlayPause("trimmer"); } catch { /* ignore */ }
     });
 
