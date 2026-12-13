@@ -673,4 +673,173 @@ describe("#278 seek during playback (film timeline)", () => {
       try { await pressPlayPause(screen); } catch { /* ignore */ }
     });
   }
+
+  // #315: Play pressed while the first clip is still loading on entering Film view must stick.
+  describe("#315 Play during the first load (Trim Film)", () => {
+    type Delay = "seeked" | "frame";
+    /** Slow the first load in the page: delay every <video> `seeked` listener, or the first-frame callbacks. */
+    async function installDelay(kind: Delay, ms: number) {
+      await browser.execute((k: string, d: number) => {
+        const w = window as unknown as { __rcDelayOff?: () => void };
+        w.__rcDelayOff?.();
+        if (k === "seeked") {
+          const orig = EventTarget.prototype.addEventListener;
+          EventTarget.prototype.addEventListener = function (this: EventTarget, type: string, l: EventListenerOrEventListenerObject | null, o?: boolean | AddEventListenerOptions) {
+            if (type === "seeked" && this instanceof HTMLVideoElement && l) {
+              const fn = typeof l === "function" ? l : (e: Event) => l.handleEvent(e);
+              return orig.call(this, type, (e: Event) => { window.setTimeout(() => fn.call(this, e), d); }, o);
+            }
+            return orig.call(this, type, l, o);
+          } as typeof EventTarget.prototype.addEventListener;
+          w.__rcDelayOff = () => { EventTarget.prototype.addEventListener = orig; w.__rcDelayOff = undefined; };
+        } else {
+          const proto = HTMLVideoElement.prototype as unknown as { requestVideoFrameCallback: (cb: FrameRequestCallback) => number };
+          const orig = proto.requestVideoFrameCallback;
+          proto.requestVideoFrameCallback = function (this: HTMLVideoElement, cb: FrameRequestCallback) {
+            return orig.call(this, ((...a: unknown[]) => window.setTimeout(() => (cb as (...x: unknown[]) => void)(...a), d)) as unknown as FrameRequestCallback);
+          };
+          w.__rcDelayOff = () => { proto.requestVideoFrameCallback = orig; w.__rcDelayOff = undefined; };
+        }
+      }, kind, ms);
+    }
+    async function removeDelay() {
+      await browser.execute(() => { (window as unknown as { __rcDelayOff?: () => void }).__rcDelayOff?.(); });
+    }
+    /** Fresh Trim mount, delay installed, Film clicked, Play pressed `pressAfterMs` later (still loading). */
+    async function enterFilmAndPress(kind: Delay, delayMs: number, pressAfterMs: number) {
+      await gotoRoute(project!.id, "sound");
+      await gotoRoute(project!.id, "trimmer");
+      const fb = await $('[data-testid="trim-viewmode-film"]');
+      await fb.waitForExist({ timeout: 15_000 });
+      await startRecorder();
+      await installDelay(kind, delayMs);
+      await mark("film");
+      await fb.click();
+      await browser.pause(pressAfterMs);
+      await mark("play");
+      await pressPlayPause("trimmer");
+    }
+    afterEach(async function () {
+      const errs = await browser.execute(() => {
+        const g = window as unknown as { __mediaErrors?: string[] };
+        const out = g.__mediaErrors ?? [];
+        g.__mediaErrors = [];
+        return out;
+      });
+      for (const e of errs) console.log(`[media-error] trimmer "${this.currentTest?.title}": ${e}`);
+      await removeDelay();
+      await stopRecorder();
+    });
+
+    for (const kind of ["seeked", "frame"] as Delay[]) {
+      it(`Play pressed while the first clip loads keeps playing (slow ${kind})`, async () => {
+        await enterFilmAndPress(kind, 1500, 300);
+        await browser.pause(5000);
+        const rec = await readRec();
+        const rows = rowsAfter(rec, "play");
+        const last = rows[rows.length - 1];
+        console.log(`[315] ${kind}: end film=${last.film} paused=${last.paused} clip=${last.clip} playing=${last.playingVideos}`);
+        expect(last.paused).toBe(false);
+        expect(last.film).toBeGreaterThan(2000);
+        // the needle agrees with the picture at the start (cuts start at in_ms=500)
+        const start = rows.find((r) => r.clip !== "-" && !r.paused);
+        expect(start).toBeTruthy();
+        console.log(`[315] ${kind}: start film=${start!.film} mediaMs=${start!.mediaMs}`);
+        // Start point is checked on the slow-seek case only: the slow-frame case holds every frame callback
+        // 1.5 s, so the hidden muted gate runs that far into the clip first (gate overrun, not #315; real
+        // gates take ~50 ms). That case logs the offset instead.
+        if (kind === "seeked") {
+          expect(Math.abs(start!.film - (start!.mediaMs - 500))).toBeLessThanOrEqual(200);
+          expect(start!.mediaMs).toBeLessThan(500 + 600);
+        }
+        try { await pressPlayPause("trimmer"); } catch { /* ignore */ }
+      });
+    }
+
+    it("Play then Pause during the first load stays paused", async () => {
+      await enterFilmAndPress("seeked", 1500, 300);
+      await browser.pause(400);
+      await mark("pause");
+      await pressPlayPause("trimmer");
+      await browser.pause(4000);
+      const rec = await readRec();
+      const rows = rowsAfter(rec, "play");
+      const last = rows[rows.length - 1];
+      console.log(`[315] play-pause: end film=${last.film} paused=${last.paused} playing=${last.playingVideos}`);
+      expect(last.paused).toBe(true);
+      expect(last.playingVideos).toBe(0);
+      expect(last.film).toBeLessThan(800);
+    });
+
+    // #318: fails before and after #315 (pre-existing: the seek target never plays). Enable with the #318 fix.
+    it.skip("a seek during the first load takes over; the entry load does not reveal over it", async () => {
+      await enterFilmAndPress("seeked", 1500, 300);
+      await browser.pause(200);
+      await mark("click");
+      await clickFrac(0.5);
+      await browser.pause(5000);
+      const rec = await readRec();
+      const a = analyseSeek(rec, "click");
+      const last = a.rows[a.rows.length - 1];
+      console.log(`[315] seek-during-load: target=${a.target} end=${last.film} clip=${last.clip}`);
+      expect(last.paused).toBe(false);
+      expect(last.film).toBeGreaterThan(a.target + 1500);
+      const tClick = markT(rec, "click");
+      const over = a.rows.filter((r) => r.t > tClick + 1000 && r.clip === project!.cuts[0]);
+      expect(over.length).toBe(0);
+      try { await pressPlayPause("trimmer"); } catch { /* ignore */ }
+    });
+
+    describe("leading title card", () => {
+      before(async () => {
+        await seedRenderPrefs(project!.id, {
+          transition: { between: "crossfade", opening: "none", closing: "none", shuffleBetween: false },
+          cards: [{ id: "e2e-315-lead", text: "LEAD", subtitle: "", color: "#1a1a2e", animation: "none", beforeClipId: project!.cuts[0] }],
+          sound: { mood: "custom", customPath: project!.musicPath, volume: "balanced", musicFadeOut: "none", musicLoop: true },
+        });
+      });
+      after(async () => {
+        await seedRenderPrefs(project!.id, {
+          transition: { between: "crossfade", opening: "none", closing: "none", shuffleBetween: false },
+          cards: [{ id: "e2e-seek-card", text: "MID ROLL", subtitle: "", color: "#1a1a2e", animation: "none", beforeClipId: project!.cuts[3] }],
+          sound: { mood: "custom", customPath: project!.musicPath, volume: "balanced", musicFadeOut: "none", musicLoop: true },
+        });
+      });
+
+      it("Play during the first load plays clip 0 after the card, never skipping it", async () => {
+        await enterFilmAndPress("seeked", 1500, 300);
+        await browser.waitUntil(
+          async () => browser.execute(() => !!document.querySelector('[data-testid="trim-card-hold"]')),
+          { timeout: 2000, interval: 50, timeoutMsg: "#315: leading card never held after Play during the load" });
+        await browser.pause(600);
+        const heldPaused = await browser.execute(() =>
+          ["trim-film-video-a", "trim-film-video-b"].map((id) => (document.querySelector(`[data-testid="${id}"]`) as HTMLVideoElement | null)?.paused ?? true));
+        for (const p of heldPaused) expect(p).toBe(true);
+        await browser.pause(8400);
+        const rec = await readRec();
+        const rows = rowsAfter(rec, "play");
+        const firstPlaying0 = rows.findIndex((r) => r.clip === project!.cuts[0] && !r.paused);
+        console.log(`[315] lead card: firstPlaying0=${firstPlaying0} of ${rows.length}`);
+        expect(firstPlaying0).toBeGreaterThanOrEqual(0);
+        const firstClip1 = rows.findIndex((r) => r.clip === project!.cuts[1]);
+        if (firstClip1 >= 0) expect(firstClip1).toBeGreaterThan(firstPlaying0);
+        try { await pressPlayPause("trimmer"); } catch { /* ignore */ }
+      });
+
+      it("Pause during the card hold stops everything and the needle", async () => {
+        await enterFilmAndPress("seeked", 1500, 300);
+        await browser.pause(700);
+        await pressPlayPause("trimmer");
+        await browser.pause(3000);
+        const rec = await readRec();
+        const rows = rowsAfter(rec, "play");
+        const last = rows[rows.length - 1];
+        expect(last.playingVideos).toBe(0);
+        const win = rows.filter((r) => r.t >= last.t - 2000);
+        const films = win.map((r) => r.film);
+        console.log(`[315] lead card pause: needle window ${Math.min(...films)}..${Math.max(...films)}`);
+        expect(Math.max(...films) - Math.min(...films)).toBeLessThan(100);
+      });
+    });
+  });
 });

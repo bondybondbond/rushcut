@@ -222,6 +222,14 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 
 ---
 
+## E2E — reproduce a "pressed while loading" race on demand by slowing the load inside the page (#315)
+
+**Problem:** a preview bug seen once in a full run (Play pressed while the first clip loaded) would not reproduce: real loads finish in ~50 ms, far shorter than a WebDriver click round-trip.
+**Solution:** before the action, wrap `EventTarget.prototype.addEventListener` so `<video>` `seeked` listeners fire N ms late, or wrap `HTMLVideoElement.prototype.requestVideoFrameCallback` so frame callbacks fire late; restore it in `afterEach`. Each delay opens a different window (before the seek lands / during the first-frame wait), and the two failed differently. See `e2e/film-seek.spec.ts` "#315". Caveats: a delayed frame callback also lets a hidden muted gate run ahead into the clip, so do not assert start points on that variant; and the playback trace (`%TEMP%\rushcut\playback-trace.log`, `diagLog`) shows which branch each press took.
+**Context:** any intermittent Trim/Sound preview race. To test the pre-fix code, back up the file and `git checkout HEAD -- <file>`: PowerShell 5 `>` writes UTF-16 and breaks the Vite build.
+
+---
+
 ## E2E — msedgedriver pinned version can drift out from under WebView2/Edge auto-update
 
 **Problem:** `pnpm test:e2e` failed with `session not created: This version of Microsoft Edge WebDriver only supports Microsoft Edge version 148. Current browser version is 150.0.4078.48` — the msedgedriver binary at `C:\Users\<you>\.cargo\bin\msedgedriver.exe` (hardcoded path in `wdio.conf.ts`, not npm-managed) is pinned to whatever version was downloaded once; Windows auto-updates the system Edge/WebView2 runtime independently and silently drifts ahead of it. Not caused by any app code change — pure environment drift between sessions.
