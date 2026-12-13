@@ -380,3 +380,4 @@ u = unknown.
 | D194 | #194 | tooling | 2026-12-13 | forward | 0 | 0 | 25 | 255 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D315 | #315 | product | 2026-12-13 | forward | 0 | 0 | 8 | 192 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D318 | #318 | product | 2026-12-13 | forward | 0 | 0 | 7 | 168 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
+| D304 | #304 | product | 2026-12-13 | forward | 0 | 0 | 31 | 716 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
