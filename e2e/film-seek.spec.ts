@@ -21,7 +21,7 @@ import { trackTestProject } from "./helpers/testProjects";
 import { seedRenderPrefs } from "./helpers/renderPrefs";
 
 type Screen = "sound" | "trimmer";
-type Row = { t: number; film: number; clip: string; mediaMs: number; paused: boolean; playingVideos: number; audioPaused: boolean | null; audioMs: number };
+type Row = { t: number; film: number; clip: string; mediaMs: number; paused: boolean; playingVideos: number; audioPaused: boolean | null; audioMs: number; onScreen: string[] };
 type Mark = { mark: string; t: number };
 type Rec = Row | Mark;
 
@@ -84,7 +84,12 @@ async function warmProxies(id: string) {
       await invoke("generate_proxies_cmd", { projectId: pid, lowPriority: false });
     } catch { /* non-fatal */ }
   }, id);
-  await browser.pause(8000);
+  // #310: wait for the proxies themselves, not a fixed time: without them the screen plays source files
+  await browser.waitUntil(async () => (await browser.execute(async (pid: string) => {
+    const { invoke } = (window as unknown as { __TAURI_INTERNALS__: { invoke: Inv } }).__TAURI_INTERNALS__;
+    const d = (await invoke("get_project", { projectId: pid })) as { clips: Array<{ include: number; proxy_path: string | null }> };
+    return d.clips.filter((c) => c.include === 1).every((c) => !!c.proxy_path);
+  }, id)) as boolean, { timeout: 180_000, interval: 3000, timeoutMsg: "proxies never became ready" });
 }
 
 async function gotoRoute(projectId: string, route: string) {
@@ -130,6 +135,17 @@ async function startRecorder() {
     const w = window as unknown as { __rec?: unknown[]; __recI?: number };
     if (w.__recI) clearInterval(w.__recI);
     w.__rec = [];
+    // #310: print real video errors, so a stalled case can be read from the log
+    const g = window as unknown as { __mediaWatch?: boolean };
+    if (!g.__mediaWatch) {
+      g.__mediaWatch = true;
+      document.addEventListener("error", (e) => {
+        const v = e.target as HTMLVideoElement;
+        if (v?.tagName !== "VIDEO" || !v.error) return;
+        ((window as unknown as { __mediaErrors?: string[] }).__mediaErrors ??= []).push(
+          `code=${v.error.code} msg=${v.error.message} clip=${v.dataset.clipId} source=${v.dataset.usingSource} t=${v.currentTime.toFixed(2)}`);
+      }, true);
+    }
     w.__recI = window.setInterval(() => {
       const head = document.querySelector('[data-testid="filmstrip-playhead"]');
       const vids = Array.from(document.querySelectorAll("video")).filter((v) => v.src);
@@ -145,6 +161,8 @@ async function startRecorder() {
         playingVideos: vids.filter((x) => !x.paused).length,
         audioPaused: audio ? audio.paused : null,
         audioMs: audio ? Math.round(audio.currentTime * 1000) : -1,
+        // every clip with any picture on screen: two during a crossfade
+        onScreen: vids.filter((x) => Number(x.style.opacity || "0") > 0).map((x) => x.dataset.clipId ?? "?"),
       });
     }, 20);
   });
@@ -330,11 +348,12 @@ function checkNeedleSteps(label: string, rows: Row[]) {
   expect(worstAhead).toBeLessThanOrEqual(AHEAD_SLACK_MS);
 }
 
-interface SeekAnalysis { target: number; revealT: number | null; revealIdx: number; before: Row; rows: Row[] }
+interface SeekAnalysis { target: number; revealT: number | null; revealIdx: number; before: Row; held: Set<string>; rows: Row[] }
 
 /**
  * Analyse one seek: `rows` = every row after the click. The needle at click+120 ms is the click
- * position T. The reveal is the first row whose visible clip is not the clip shown at the click.
+ * position T. The reveal is the first row showing a clip that had no picture on screen at the click
+ * (#310: during a crossfade two clips are on screen, and the click leaves the incoming one held).
  */
 function analyseSeek(rec: Rec[], clickLabel: string, nth = 0): SeekAnalysis {
   const all = rowsAfter(rec, clickLabel, nth);
@@ -343,8 +362,9 @@ function analyseSeek(rec: Rec[], clickLabel: string, nth = 0): SeekAnalysis {
   const before = beforeRows[beforeRows.length - 1];
   const settled = all.filter((r) => r.t >= tClick + 120);
   const target = settled[0].film;
-  const revealIdx = settled.findIndex((r) => r.clip !== before.clip && r.clip !== "-");
-  return { target, revealT: revealIdx >= 0 ? settled[revealIdx].t - tClick : null, revealIdx, before, rows: settled };
+  const held = new Set(before.onScreen);
+  const revealIdx = settled.findIndex((r) => !held.has(r.clip) && r.clip !== "-");
+  return { target, revealT: revealIdx >= 0 ? settled[revealIdx].t - tClick : null, revealIdx, before, held, rows: settled };
 }
 
 /** Criterion 1 body, shared by forward / backward / overlap / pre-end cases. */
@@ -360,7 +380,9 @@ function assertSeekLands(label: string, rec: Rec[], opts: { music: boolean }) {
   // while loading: the old clip is frozen (not playing), the needle holds at the click
   const pending = a.rows.slice(0, a.revealIdx);
   for (const r of pending) {
-    expect(r.clip).toBe(a.before.clip);
+    // one held picture, one that was already on screen, and it does not change while loading
+    expect(a.held.has(r.clip)).toBe(true);
+    expect(r.clip).toBe(pending[0].clip);
     expect(Math.abs(r.film - a.target)).toBeLessThanOrEqual(BACK_TOL_MS + 110);
   }
   if (pending.length > 5) {
@@ -433,7 +455,14 @@ describe("#278 seek during playback (film timeline)", () => {
         await openScreen(project!.id, screen);
         await startRecorder();
       });
-      afterEach(async () => {
+      afterEach(async function () {
+        const errs = await browser.execute(() => {
+          const g = window as unknown as { __mediaErrors?: string[] };
+          const out = g.__mediaErrors ?? [];
+          g.__mediaErrors = [];
+          return out;
+        });
+        for (const e of errs) console.log(`[media-error] ${screen} "${this.currentTest?.title}": ${e}`);
         await stopRecorder();
         // stop playback so the next case starts clean
         try { await pressPlayPause(screen); } catch { /* ignore */ }
@@ -465,10 +494,18 @@ describe("#278 seek during playback (film timeline)", () => {
         await browser.pause(5500);
         const rec = await readRec();
         const a = analyseSeek(rec, "click");
-        const seen = new Set(a.rows.filter((r) => r.t < markT(rec, "click") + 1800 && r.clip !== "-").map((r) => r.clip));
-        console.log(`[film-seek] ${screen} pre-end: clips seen after click = ${seen.size}, target=${a.target}`);
-        // only the old clip (frozen) and the clicked clip ever show: no clip after the old one
-        expect(seen.size).toBeLessThanOrEqual(2);
+        const seen = new Set(a.rows.filter((r) => r.t < markT(rec, "click") + 1800 && r.clip !== "-" && !a.held.has(r.clip)).map((r) => r.clip));
+        console.log(`[film-seek] ${screen} pre-end: new clips seen after click = ${seen.size}, target=${a.target}`);
+        // apart from what was on screen at the click, only the clicked clip ever shows
+        expect(seen.size).toBeLessThanOrEqual(1);
+        // and until it shows, the picture is one held frame: a clip already fading in must not carry on
+        const pending = a.rows.slice(0, a.revealIdx).filter((r) => r.t >= markT(rec, "click") + 150);
+        for (const r of pending) {
+          expect(a.held.has(r.clip)).toBe(true);
+          expect(r.clip).toBe(pending[0].clip);
+          expect(r.paused).toBe(true);
+        }
+        if (pending.length > 5) expect(pending[pending.length - 1].mediaMs - pending[0].mediaMs).toBeLessThanOrEqual(60);
         expect(a.target).toBeGreaterThan(12000);
         checkNeedleSteps(`${screen} pre-end`, a.rows);
         expect(a.revealT).not.toBeNull();
@@ -487,10 +524,11 @@ describe("#278 seek during playback (film timeline)", () => {
         const rec = await readRec();
         trace(`${screen} rapid`, rec);
         const a = analyseSeek(rec, "click");
-        const clipsAfterFirst = new Set(rowsAfter(rec, "pre").filter((r) => r.t >= markT(rec, "pre") + 300 && r.t < markT(rec, "click") + 1800 && r.clip !== "-").map((r) => r.clip));
-        console.log(`[film-seek] ${screen} rapid: clips shown after the first click = ${clipsAfterFirst.size}`);
-        // old clip + final clip only: the first click's clip never appeared
-        expect(clipsAfterFirst.size).toBeLessThanOrEqual(2);
+        const heldAtPre = new Set(rec.filter(isRow).filter((r) => r.t < markT(rec, "pre")).slice(-1)[0].onScreen);
+        const newClips = new Set(rowsAfter(rec, "pre").filter((r) => r.t >= markT(rec, "pre") + 300 && r.t < markT(rec, "click") + 1800 && r.clip !== "-" && !heldAtPre.has(r.clip)).map((r) => r.clip));
+        console.log(`[film-seek] ${screen} rapid: new clips shown after the first click = ${newClips.size}`);
+        // apart from what was already on screen, only the final clip: the first click's clip never appeared
+        expect(newClips.size).toBeLessThanOrEqual(1);
         expect(a.revealT).not.toBeNull();
         expect(Math.abs(a.target - a.before.film)).toBeGreaterThan(1000);
         const reveal = a.rows[a.revealIdx];

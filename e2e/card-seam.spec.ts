@@ -121,9 +121,23 @@ async function playPause(screen: Screen) {
 
 async function startRecorder() {
   await browser.execute(() => {
+    // #310: record every real video error (the planted `new Event("error")` ones carry no v.error).
+    function watchMediaErrors() {
+      const g = window as unknown as { __mediaWatch?: boolean };
+      if (g.__mediaWatch) return;
+      g.__mediaWatch = true;
+      document.addEventListener("error", (e) => {
+        const v = e.target as HTMLVideoElement;
+        if (v?.tagName !== "VIDEO" || !v.error) return;
+        console.warn("media-error", v.error.code, v.error.message);
+        ((window as unknown as { __mediaErrors?: string[] }).__mediaErrors ??= []).push(
+          `code=${v.error.code} msg=${v.error.message} clip=${v.dataset.clipId} source=${v.dataset.usingSource} t=${v.currentTime.toFixed(2)} ready=${v.readyState}`);
+      }, true);
+    }
     const w = window as unknown as { __rec?: unknown[]; __recI?: number };
     if (w.__recI) clearInterval(w.__recI);
     w.__rec = [];
+    watchMediaErrors();
     w.__recI = window.setInterval(() => {
       const head = document.querySelector('[data-testid="filmstrip-playhead"]');
       const vids = Array.from(document.querySelectorAll("video")).filter((v) => v.src);
@@ -152,8 +166,8 @@ async function mark(label: string) {
 const readRec = async () => (await browser.execute(() => (window as unknown as { __rec: unknown[] }).__rec)) as Rec[];
 
 /** Real click event on the card tile, `frac` of the way across it. */
-async function clickCard(cardId: string, frac: number, label = "") {
-  await browser.execute((id: string, f: number, mk: string) => {
+async function clickCard(cardId: string, frac: number, label = "", plant = false) {
+  await browser.execute((id: string, f: number, mk: string, pl: boolean) => {
     const track = document.querySelector('[data-testid="sticky-filmstrip"] > div') as HTMLElement;
     const card = document.querySelector(`[data-testid="filmstrip-card-${id}"]`) as HTMLElement;
     const tr = track.getBoundingClientRect();
@@ -162,11 +176,35 @@ async function clickCard(cardId: string, frac: number, label = "") {
       track.scrollLeft += cr.left - tr.left - tr.width / 2 + cr.width / 2;
       cr = card.getBoundingClientRect();
     }
+    // #310 control: a copy of the outgoing picture, taken BEFORE the click (after it the visible
+    // element may already hold the next clip), shown over everything for 120 ms once the card goes.
+    let flash: HTMLCanvasElement | null = null;
+    if (pl) {
+      const before = Array.from(document.querySelectorAll("video")).find((x) => x.src && x.style.opacity === "1") as HTMLVideoElement;
+      flash = document.createElement("canvas");
+      flash.width = before.videoWidth; flash.height = before.videoHeight;
+      flash.getContext("2d")!.drawImage(before, 0, 0);
+      const r = before.getBoundingClientRect();
+      flash.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;object-fit:contain;z-index:999;display:none;background:#000`;
+      document.body.appendChild(flash);
+    }
     track.dispatchEvent(new MouseEvent("click", {
       bubbles: true, clientX: Math.round(cr.left + cr.width * f), clientY: Math.round(tr.top + tr.height * 0.7),
     }));
     if (mk) (window as unknown as { __rec: unknown[] }).__rec.push({ mark: mk, t: performance.now() });
-  }, cardId, frac, label);
+    if (flash) {
+      const c = flash;
+      let had = false;
+      const iv = window.setInterval(() => {
+        if (document.querySelector('[data-testid="film-card-hold"], [data-testid="trim-card-hold"]')) had = true;
+        else if (had) {
+          window.clearInterval(iv);
+          c.style.display = "block";
+          window.setTimeout(() => c.remove(), 120);
+        }
+      }, 10);
+    }
+  }, cardId, frac, label, plant);
 }
 
 /** Resolve (in page) as soon as the card overlay has gone, then run `then` immediately. */
@@ -323,7 +361,14 @@ describe("#305/#300 the hand-over around a title card", () => {
         await openScreen(screen);
         await startRecorder();
       });
-      afterEach(async () => {
+      afterEach(async function () {
+        const errs = await browser.execute(() => {
+          const g = window as unknown as { __mediaErrors?: string[] };
+          const out = g.__mediaErrors ?? [];
+          g.__mediaErrors = [];
+          return out;
+        });
+        for (const e of errs) console.log(`[media-error] ${screen} "${this.currentTest?.title}": ${e}`);
         try {
           if (await browser.execute(() => Array.from(document.querySelectorAll("video")).some((v) => !v.paused))) await playPause(screen);
         } catch { /* ignore */ }
@@ -453,6 +498,7 @@ describe("#305/#300 the hand-over around a title card", () => {
         await playPause(screen);
         await browser.pause(6000);
         const rows = rowsAfter(await readRec(), "resume");
+        trace(`${screen} pause-in-wait resumed`, rows);
         expect(cardShownMs(rows)).toBeLessThan(800); // not the whole card again
         const res = analyse(rows, await clipStarts());
         expectInOrder(`${screen} pause-in-wait resumed`, res, 0, 2);
@@ -598,6 +644,9 @@ describe("#305/#300 the hand-over around a title card", () => {
         const rows = rowsAfter(await readRec(), "fail2");
         const resumed = playingClip1(rows);
         console.log(`[card-seam] ${screen} error-twice: source=${source} at=${at.media.toFixed(0)} resumed=${resumed?.mediaMs}`);
+        const pictures = await browser.execute(() => Array.from(document.querySelectorAll("video")).filter((v) => v.dataset.clipId)
+          .map((v) => `source=${v.dataset.usingSource} shown=${v.style.opacity} paused=${v.paused} t=${v.currentTime.toFixed(2)} picture=${v.videoWidth}x${v.videoHeight}`).join(" | "));
+        console.log(`[card-seam] ${screen} error-twice elements: ${pictures}`);
         expect(source).toBe(true);
         expect(resumed!.mediaMs).toBeGreaterThanOrEqual(at.media - 200);
         expect(await worstBackOf("fail")).toBeLessThanOrEqual(BACK_TOL_MS);
@@ -632,29 +681,7 @@ describe("#305/#300 the hand-over around a title card", () => {
             const cast = await startScreencast();
             await browser.pause(600);
             const atClick = cast.count();
-            await clickCard(CARD_A, 0.5);
-            if (plant) {
-              await browser.execute(() => {
-                const seen = () => !!document.querySelector('[data-testid="film-card-hold"], [data-testid="trim-card-hold"]');
-                const before = Array.from(document.querySelectorAll("video")).find((x) => x.src && x.style.opacity === "1") as HTMLVideoElement;
-                // a copy of the outgoing picture, shown over everything for 120 ms once the card goes
-                const c = document.createElement("canvas");
-                c.width = before.videoWidth; c.height = before.videoHeight;
-                c.getContext("2d")!.drawImage(before, 0, 0);
-                const r = before.getBoundingClientRect();
-                c.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;object-fit:contain;z-index:999;display:none;background:#000`;
-                document.body.appendChild(c);
-                let had = false;
-                const iv = window.setInterval(() => {
-                  if (seen()) had = true;
-                  else if (had) {
-                    window.clearInterval(iv);
-                    c.style.display = "block";
-                    window.setTimeout(() => c.remove(), 120);
-                  }
-                }, 10);
-              });
-            }
+            await clickCard(CARD_A, 0.5, "", plant);
             await browser.pause(3500);
             const sigs = await frameSignatures(await cast.stop());
             const old = sigs.slice(0, atClick).filter((x) => !isFlat(x));

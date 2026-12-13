@@ -135,10 +135,10 @@ describe("Sound screen", () => {
     expect(className).toContain("bg-white/15");
   });
 
-  it("volume chips are hidden when 'No Music' is selected", async () => {
+  it("the Music tab shows no volume chips (they live on the Master tab)", async () => {
     if (!projectId) return;
     const volumeChip = await $('[data-testid="chip-volume-subtle"]');
-    expect(await volumeChip.isExisting()).toBe(false);
+    expect(await volumeChip.isDisplayed()).toBe(false);
   });
 
   it("clicking 'Rushcut Library' expands 4 mood chips", async () => {
@@ -163,7 +163,7 @@ describe("Sound screen", () => {
     expect(libraryClass).toContain("99B3FF");
   });
 
-  it("clicking 'Cinematic' chip makes it active and shows volume chips", async () => {
+  it("clicking 'Cinematic' chip makes it active; volume chips show on the Master tab", async () => {
     if (!projectId) return;
     const cinematicChip = await $('[data-testid="chip-mood-cinematic"]');
     await cinematicChip.click();
@@ -177,10 +177,12 @@ describe("Sound screen", () => {
     const noneClass = await noneChip.getAttribute("class");
     expect(noneClass).not.toContain("bg-white/15");
 
-    // Volume chips should now be visible
+    // Volume chips are visible on the Master tab
+    await (await $('[data-testid="music-tab-mixer"]')).click();
     const subtleChip = await $('[data-testid="chip-volume-subtle"]');
-    await subtleChip.waitForExist({ timeout: 3_000 });
-    expect(await subtleChip.isDisplayed()).toBe(true);
+    await subtleChip.waitForDisplayed({ timeout: 3_000 });
+    await (await $('[data-testid="music-tab-music"]')).click();
+    await cinematicChip.waitForDisplayed({ timeout: 3_000 });
   });
 
   it("right column shows chosen-effects chip after selecting Cinematic", async () => {
@@ -207,6 +209,11 @@ describe("Sound screen", () => {
     await balancedChip.waitForExist({ timeout: 3_000 });
     const balancedClass = await balancedChip.getAttribute("class");
     expect(balancedClass).toContain("99B3FF");
+    await (await $('[data-testid="music-tab-mixer"]')).click();
+    await balancedChip.waitForDisplayed({ timeout: 3_000 });
+    ensureScreenshotsDir();
+    await browser.saveScreenshot(path.join(SCREENSHOTS, "sound-B-master.png"));
+    await (await $('[data-testid="music-tab-music"]')).click();
 
     ensureScreenshotsDir();
     await browser.saveScreenshot(path.join(SCREENSHOTS, "sound-B-cinematic.png"));
