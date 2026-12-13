@@ -1774,3 +1774,10 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 **Problem:** filenames are picked from what is on disk, so after a failed, cancelled or hand-deleted export another same-named project reuses the path. Deleting the first project then recycled the second's film.
 **Solution:** `get_project_output_paths` returns only paths the project owns. Use it for anything that removes an export. A failed job can still hold a finished film (copied before `DONE:`, or failed by the 60-minute timeout), so job status alone is not ownership either.
 **Context:** `src-tauri/src/db.rs` (`owned_output_paths`), `e2e/qa-delete-shared-export.spec.ts` (needs `QA_ISOLATE_RENDER=1`). Concurrent same-name exports are #321.
+
+## Audio — judging the film's sound: single-pass loudnorm rides the music, and a small boost can be too small to test (#323, 2026-12-13)
+
+**Problem:** the owner found some sound lacking. In a film with most clips muted, `amix` and the music volume hand `loudnorm` a signal about 14 dB under target, and single-pass mode then changes the level over time (measured: up to +3.9 dB relative to the music file at the start, about 0 dB after 60 s).
+**Outcome:** a blind headphone test found very little difference for a fixed gain, a 384k final encode, fewer encode generations and +6 dB camera sound. No change. The +6 dB raised its excerpt by only 0.7 dB, so it did not rule out camera level. TV and YouTube playback were not tested.
+**Method:** measure what a per-stream gain change does to the mixed output before counting a listening round as a test of that stream.
+**Trap:** when rebuilding a mix for comparison, AAC in an mkv intermediate keeps a 1024-sample (21 ms) lead-in, so a null test against a PCM chain shows a large false difference.
