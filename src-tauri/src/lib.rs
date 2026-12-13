@@ -1395,6 +1395,18 @@ fn scan_folder(folder_path: String) -> Result<Vec<ClipMeta>, String> {
     Ok(results)
 }
 
+/// Read-only: does any job's exported file still exist? Drives the delete dialog wording (#304).
+#[tauri::command]
+async fn project_has_exports_cmd(project_id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = get_project_output_paths(&project_id)
+            .map_err(|e| format!("Failed to read project exports: {}", e))?;
+        recycle::any_exists(&paths)
+    })
+    .await
+    .map_err(|e| format!("Failed to check project exports: {}", e))?
+}
+
 /// Delete a project and all associated clips and jobs.
 /// Exported MP4s are moved to the Windows Recycle Bin first (#274); if any move fails the
 /// DB rows are kept and an error is returned. Missing files are skipped.
@@ -3790,6 +3802,7 @@ pub fn run() {
             get_render_status_cmd,
             list_projects_cmd,
             delete_project_cmd,
+            project_has_exports_cmd,
             open_output_path,
             open_folder_cmd,
             open_in_player_cmd,

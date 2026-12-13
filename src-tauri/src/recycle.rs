@@ -72,6 +72,29 @@ pub fn move_to_recycle_bin(_path: &str, _owner: isize) -> Result<(), String> {
     Err("Recycle Bin is only available on Windows".to_string())
 }
 
+/// The one "is there an export at this path" rule, shared by delete and the delete
+/// dialog (#304). Err = cannot tell, which must never read as "no file".
+fn export_present(path: &str) -> Result<bool, String> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{path}: cannot check file: {e}")),
+    }
+}
+
+/// True if at least one path exists. Err only when none was found and one could not be checked.
+pub fn any_exists(paths: &[String]) -> Result<bool, String> {
+    let mut unknown = None;
+    for p in paths {
+        match export_present(p) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(e) => unknown = Some(e),
+        }
+    }
+    unknown.map_or(Ok(false), Err)
+}
+
 /// Move every existing, distinct path to the Bin. A missing file is skipped.
 /// Stops at the first failure and returns Err so the caller keeps the DB rows.
 pub fn recycle_all(paths: &[String], owner: isize) -> Result<(), String> {
@@ -80,10 +103,8 @@ pub fn recycle_all(paths: &[String], owner: isize) -> Result<(), String> {
         if !seen.insert(p.to_lowercase()) {
             continue;
         }
-        match std::fs::metadata(p) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("{p}: cannot check file: {e}")),
+        if !export_present(p)? {
+            continue;
         }
         move_to_recycle_bin(p, owner).map_err(|e| format!("{p}: {e}"))?;
     }
@@ -120,6 +141,24 @@ mod tests {
         assert!(r.is_err(), "locked file must not report success");
         assert!(f.exists(), "locked file must still exist");
         drop(h);
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn any_exists_never_reads_unknown_as_missing() {
+        let dir = std::env::temp_dir().join("rushcut_recycle_test_304");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("rushcut_304_test.mp4");
+        std::fs::write(&f, b"x").unwrap();
+        let there = f.to_string_lossy().to_string();
+        let missing = dir.join("nope.mp4").to_string_lossy().to_string();
+        let unknown = dir.join("bad<name.mp4").to_string_lossy().to_string(); // invalid name, not NotFound
+        assert_eq!(any_exists(&[]), Ok(false));
+        assert_eq!(any_exists(&[missing.clone()]), Ok(false));
+        assert_eq!(any_exists(&[missing.clone(), there.clone()]), Ok(true));
+        assert_eq!(any_exists(&[unknown.clone(), there.clone()]), Ok(true));
+        assert!(any_exists(&[unknown, missing]).is_err());
         let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_dir(&dir);
     }

@@ -41,6 +41,8 @@ export default function Library() {
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
   const [renaming, setRenaming] = useState<RenamingState | null>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  // #304: the newest trash click wins; a slower, earlier export check is dropped.
+  const deleteCheckRef = useRef(0);
 
   // Ref mirror of `jobs` so the (mount-once) event listeners can map an
   // incoming jobId -> projectId without going stale.
@@ -178,6 +180,20 @@ export default function Library() {
     }
   }
 
+  // #304: word the dialog from the files of every export, not the latest job's status.
+  async function requestDelete(projectId: string, name: string) {
+    const check = ++deleteCheckRef.current;
+    setPendingDelete(null);
+    setError(null);
+    try {
+      const hasRenders = await invoke<boolean>("project_has_exports_cmd", { projectId });
+      if (check === deleteCheckRef.current) setPendingDelete({ id: projectId, name, hasRenders });
+    } catch (e) {
+      console.error("[library] export check failed:", e);
+      if (check === deleteCheckRef.current) setError("Couldn't check the exported video, so the project was kept.");
+    }
+  }
+
   async function confirmDelete(projectId: string) {
     setDeletingId(projectId);
     setPendingDelete(null);
@@ -304,7 +320,7 @@ export default function Library() {
                     </button>
                     <button
                       data-testid="btn-delete-project"
-                      onClick={() => setPendingDelete({ id: p.id, name: p.name, hasRenders: state === "done" })}
+                      onClick={() => requestDelete(p.id, p.name)}
                       disabled={deletingId === p.id}
                       className="p-1.5 text-red-400/60 hover:text-red-400 hover:bg-red-400/10 rounded transition-colors disabled:opacity-40"
                       aria-label="Delete project"
