@@ -351,18 +351,68 @@ pub fn rename_project(project_id: &str, name: &str) -> Result<(), rusqlite::Erro
     Ok(())
 }
 
-/// Return all local_output_path values for jobs belonging to a project.
-/// Used by delete_project_cmd to clean up rendered MP4 files from disk before removing DB rows.
+/// The export paths that are this project's to remove (#274, #320).
+/// Used by delete_project_cmd and by the dialog's "has exports" check.
 pub fn get_project_output_paths(project_id: &str) -> Result<Vec<String>, rusqlite::Error> {
     let conn = Connection::open(db_path())?;
     let mut stmt = conn.prepare(
-        "SELECT local_output_path FROM jobs WHERE project_id = ?1 AND local_output_path IS NOT NULL",
+        "SELECT project_id, status, local_output_path, created_at FROM jobs WHERE local_output_path IS NOT NULL",
     )?;
     // A row that cannot be read must abort the delete (#274), never be silently dropped.
-    let paths: Vec<String> = stmt
-        .query_map(params![project_id], |row| row.get(0))?
-        .collect::<Result<Vec<String>, _>>()?;
-    Ok(paths)
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(OutputClaim {
+                project_id: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                status: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                path: r.get(2)?,
+                created_at: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(owned_output_paths(&rows, project_id))
+}
+
+/// One job's record of an export path.
+struct OutputClaim {
+    project_id: String,
+    status: String,
+    path: String,
+    created_at: String,
+}
+
+/// Windows path equality: case, slash direction, `\\?\` prefix and trailing separators ignored.
+fn path_key(path: &str) -> String {
+    let p = path.replace('/', r"\").to_lowercase();
+    p.strip_prefix(r"\\?\").unwrap_or(&p).trim_end_matches('\\').to_string()
+}
+
+/// Filenames are reused once a file is gone, so two projects can record the same path (#320).
+/// A shared path is this project's only if it finished a film there, no other project has a
+/// finished or running job on it, and every other project's job on it is older. Any doubt
+/// leaves the file on disk. (A failed job can still have written a film, hence the age test.)
+fn owned_output_paths(rows: &[OutputClaim], project_id: &str) -> Vec<String> {
+    rows.iter()
+        .filter(|mine| mine.project_id == project_id)
+        .filter(|mine| {
+            let key = path_key(&mine.path);
+            let others: Vec<&OutputClaim> = rows
+                .iter()
+                .filter(|o| o.project_id != project_id && path_key(&o.path) == key)
+                .collect();
+            if others.is_empty() {
+                return true;
+            }
+            let my_film = rows
+                .iter()
+                .filter(|r| r.project_id == project_id && r.status == "done" && path_key(&r.path) == key)
+                .map(|r| r.created_at.as_str())
+                .max();
+            my_film.is_some_and(|at| {
+                others.iter().all(|o| o.status == "failed" && o.created_at.as_str() < at)
+            })
+        })
+        .map(|mine| mine.path.clone())
+        .collect()
 }
 
 /// Delete a project and all its clips and jobs.
@@ -1502,5 +1552,48 @@ mod in_flight_tests {
         assert!(!any_work_in_flight_on(&c, CRASHED_JOB_LIMIT_SECS).unwrap());
         claim(&c, "fresh", "encoding", Some(30));
         assert!(any_work_in_flight_on(&c, CRASHED_JOB_LIMIT_SECS).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod owned_output_paths_tests {
+    use super::{owned_output_paths, OutputClaim};
+
+    fn job(project: &str, status: &str, path: &str, created: &str) -> OutputClaim {
+        OutputClaim { project_id: project.into(), status: status.into(), path: path.into(), created_at: created.into() }
+    }
+    const P: &str = r"C:\films\trip-01.mp4";
+
+    #[test]
+    fn unshared_paths_are_kept_whatever_the_status() {
+        let rows = [job("a", "failed", P, "1"), job("b", "done", r"C:\films\trip-02.mp4", "2")];
+        assert_eq!(owned_output_paths(&rows, "a"), vec![P.to_string()]);
+    }
+    #[test]
+    fn failed_then_reused_belongs_to_the_later_film() {
+        let rows = [job("a", "failed", P, "1"), job("b", "done", P, "2")];
+        assert!(owned_output_paths(&rows, "a").is_empty());
+        assert_eq!(owned_output_paths(&rows, "b"), vec![P.to_string()]);
+    }
+    #[test]
+    fn two_films_or_a_running_job_keep_the_file() {
+        for status in ["done", "pending", "processing"] {
+            let rows = [job("a", "done", P, "2"), job("b", status, P, "1")];
+            assert!(owned_output_paths(&rows, "a").is_empty(), "{status}");
+        }
+    }
+    #[test]
+    fn a_later_failed_job_keeps_the_file() {
+        // it may have written a film before being marked failed
+        let rows = [job("a", "done", P, "1"), job("b", "failed", P, "2")];
+        assert!(owned_output_paths(&rows, "a").is_empty());
+        assert!(owned_output_paths(&rows, "b").is_empty());
+    }
+    #[test]
+    fn spelling_differences_are_one_file() {
+        for other in [r"c:\FILMS\Trip-01.mp4", "C:/films/trip-01.mp4", r"\\?\C:\films\trip-01.mp4"] {
+            let rows = [job("a", "failed", P, "1"), job("b", "done", other, "2")];
+            assert!(owned_output_paths(&rows, "a").is_empty(), "{other}");
+        }
     }
 }

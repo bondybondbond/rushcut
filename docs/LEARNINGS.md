@@ -1768,3 +1768,9 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 **Problem:** the preview specs failed differently run to run, and video error events carried no detail.
 **Solution:** (1) during a crossfade two clips are on screen, and a click leaves the incoming one held while the target loads: "the new clip appeared" means a clip that had no picture at the click, not just "not the previous one". (2) A planted wrong-frame control must copy the picture before the click, in the same page step; copying it afterwards can capture the new clip and miss. (3) Record `video.error.code` / `message` with a capture-phase `error` listener (planted `new Event("error")` ones have no `video.error`), so real decode errors show in the run log.
 **Context:** `e2e/film-seek.spec.ts`, `e2e/card-seam.spec.ts`. The app's own `%TEMP%\rushcut\playback-trace.log` also records Play, seek and reload events and is shared with QA runs: read it before guessing.
+
+## Data — an export path on a job row is not proof the job owns that file (#320, 2026-12-13)
+
+**Problem:** filenames are picked from what is on disk, so after a failed, cancelled or hand-deleted export another same-named project reuses the path. Deleting the first project then recycled the second's film.
+**Solution:** `get_project_output_paths` returns only paths the project owns. Use it for anything that removes an export. A failed job can still hold a finished film (copied before `DONE:`, or failed by the 60-minute timeout), so job status alone is not ownership either.
+**Context:** `src-tauri/src/db.rs` (`owned_output_paths`), `e2e/qa-delete-shared-export.spec.ts` (needs `QA_ISOLATE_RENDER=1`). Concurrent same-name exports are #321.
