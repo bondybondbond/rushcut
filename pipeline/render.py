@@ -1499,8 +1499,13 @@ def run_pipeline(
             counter.update(g_start)
             _lo, _hi = checkpoints["cards"], checkpoints["render"]
 
-            def _batch_tick(frac, _bi=bi, _lo=_lo, _hi=_hi):
-                report(int(_lo + (_bi + frac) / progress["total"] * (_hi - _lo)))
+            def _batch_tick(frac, _bi=bi, _lo=_lo, _hi=_hi, _sent=[-1]):
+                # Only a changed percentage is sent: FFmpeg can keep reporting while stuck, and each
+                # repeat would reset the export screen's "taking longer than expected" clock.
+                pct = int(_lo + (_bi + frac) / progress["total"] * (_hi - _lo))
+                if pct > _sent[0]:
+                    _sent[0] = pct
+                    report(pct)
 
             _batch_frame = counter.run_frames(round(g_start * fps_f), n_frames, fps_f)
 
