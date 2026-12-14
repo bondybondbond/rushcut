@@ -385,3 +385,4 @@ u = unknown.
 | D323 | #323 | product | 2026-12-13 | forward | 0 | 0 | 3 | 39 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) | investigation, no app change |
 | D307 | #307 #272 | product | 2026-12-14 | forward | 2 | 0 | 63 | 879 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D310 | #310 #326 | tooling | 2026-12-14 | forward | 0 | 1 | 50 | 783 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
+| D324 | #324 | tooling | 2026-12-14 | forward | 0 | 0 | 31 | 150 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
