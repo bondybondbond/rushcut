@@ -97,6 +97,23 @@ try:
 finally:
     utils.subprocess.Popen = real_popen
 
+
+# #324: a stalled FFmpeg can keep repeating one position. Passing the repeats on would
+# keep resetting the export screen's stall clock.
+class RepeatingProc(FakeProc):
+    def __init__(self, *a, **k):
+        import io as _io
+        self.stdout = _io.StringIO("out_time_us=500000\n" * 5 + "out_time_us=1000000\n" * 5)
+
+
+utils.subprocess.Popen = RepeatingProc
+try:
+    fracs = []
+    utils.ffmpeg_run_progress(["ffmpeg", "x"], on_tick=fracs.append, total_duration_s=2.0)
+    check("a repeated position ticks once, a new position ticks again", fracs == [0.25, 0.5])
+finally:
+    utils.subprocess.Popen = real_popen
+
 if failed:
     print(f"{failed} FAILED")
     sys.exit(1)
