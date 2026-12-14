@@ -203,38 +203,18 @@ Always **green** (`#22c55e`), never white/grey.
 
 **Note:** the `.progress-indeterminate` marquee class above is documented but was never actually implemented in `globals.css` or used anywhere (confirmed via repo-wide grep, #140 session) — treat it as aspirational, not a real pattern to copy yet.
 
-### Export screen: ring + phase bar + status card (#267)
+### Export screen: ring + phase bar + status card (#267, words #307)
 
-Three layers, each answering one question; the ring is the largest and the card the quietest. Heading stays "Export".
+Three layers, one story; the ring is the largest and the card the quietest. Heading stays "Export".
 
-- **Ring** (`ProgressRing` in `Render.tsx`): 150px green (`#22c55e`) SVG ring on a `white/10` track, the percentage inside (`progress-pct` holds only the number) and "N elapsed" under it. No time-left estimate anywhere: RushCut has no honest ETA. The #140/#141 stall pulse (`animate-pulse`) is applied to the ring arc.
-- **Phase bar** Prepare / Process / Finish, 20px dots on a thin track. Phase comes only from the raw pipeline stage (`phaseOf`), never from the percent; it never moves backwards. A phase before the current one is done (green dot, check), the current one has a ring dot and bold text, later ones are `white/20`. Nothing is marked current before the first stage arrives.
-- **Status card** (`#1a1a1a`, `white/[0.07]` border, 10px radius): the honest stage text. The whole row toggles the detail line only when the pipeline sent one; otherwise it is a plain row (no chevron, no pointer). Never write detail text the pipeline did not send.
+- **Ring** (`ProgressRing` in `Render.tsx`): 150px green (`#22c55e`) SVG ring on a `white/10` track, the percentage inside (`progress-pct` holds only the number) and "N elapsed" under it. No time-left estimate anywhere: RushCut has no honest ETA.
+- **Phase bar** Prepare / Build / Sound, 20px dots on a thin track. Phase comes only from the raw pipeline stage (`phaseOf`), never from the percent; it never moves backwards. A phase before the current one is done (green dot, check), the current one has a ring dot and bold text, later ones are `white/20`. Nothing is marked current before the first stage arrives.
+- **Status card** (`#1a1a1a`, `white/[0.07]` border, 10px radius): a status line and a second line, both from `statusLines()` in `exportPhase.ts`. The status line says what is happening to the film and belongs to the current step. The second line appears only when it adds information (a real count, or the fade being added), never to fill space. It stays mounted so nothing moves. No toggle.
+- **Words:** never "finish", "done" or "ready" for a stage still running. No engine terms. Counts are of work really completed and never fall.
 
 ### Stall pulse (Render screen, #140/#141)
 
-When a real pipeline signal (`pipeline-progress`/`pipeline-stage`) hasn't arrived for >8s, the progress ring (formerly a flat bar) switches to a subtle "still alive" pulse instead of sitting visually frozen — Tailwind's built-in `animate-pulse` on the ring arc, no custom keyframes. The reassurance text lives inline next to the stage label (not below the bar) so nothing ever shifts when it appears/disappears:
-
-```tsx
-<div className="flex justify-between items-baseline text-sm gap-2">
-  <span className="flex items-baseline min-w-0">
-    <span data-testid="stage-label" className="text-[#a3a3a3] truncate" title={stage}>{stage}</span>
-    <span
-      data-testid="still-working-note"
-      aria-hidden={!barPulsing}
-      className={`italic text-[#a3a3a3] whitespace-nowrap shrink-0 transition-opacity duration-500 motion-reduce:transition-none ${
-        barPulsing ? "opacity-100" : "opacity-0"
-      } ${noteVisible ? "visible" : "invisible"}`}
-    >
-      {" · Still working"}
-    </span>
-  </span>
-</div>
-{/* #267: the percentage now lives in the ring (ProgressRing); the pulse is on the ring arc. */}
-```
-
-**Rule (learned live, #140):** never replace the real stage label with the reassurance text — a first pass did this and the user lost their place in the process. The stage label must always stay visible; the reassurance is additive.
-**Layout-shift fix (#141):** the note span is permanently mounted (never `{barPulsing && <span>}`) — only `opacity`/`visibility` toggle, so it never triggers a reflow. `visibility` (Tailwind `invisible`/`visible`) is driven by a separate `noteVisible` state, synced true immediately on show but delayed ~500ms on hide (matching the opacity transition duration) so hiding fades instead of cutting instantly — see the full pattern + the `justify-between`/3-child gotcha in `docs/LEARNINGS.md` under the `CSS` tag. `stage-label` itself gets `truncate` + a `title` tooltip as a fallback in case a future very-long stage string would otherwise push the note off-row.
+When no pipeline signal (`pipeline-progress`/`pipeline-stage`) has arrived for >8s, the ring arc pulses (Tailwind `animate-pulse`, no custom keyframes). There is no reassurance text: the pulse is the "still alive" signal (#307 removed "Still working").
 
 ---
 

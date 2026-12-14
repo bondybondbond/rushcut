@@ -1781,3 +1781,8 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 **Outcome:** a blind headphone test found very little difference for a fixed gain, a 384k final encode, fewer encode generations and +6 dB camera sound. No change. The +6 dB raised its excerpt by only 0.7 dB, so it did not rule out camera level. TV and YouTube playback were not tested.
 **Method:** measure what a per-stream gain change does to the mixed output before counting a listening round as a test of that stream.
 **Trap:** when rebuilding a mix for comparison, AAC in an mkv intermediate keeps a 1024-sample (21 ms) lead-in, so a null test against a PCM chain shows a large false difference.
+
+## Pipeline -- live "N of M clips" progress, and test runs that eat C: (#307, 2026-12-14)
+
+**Count from `frame=`, not `out_time`:** in a run that carries audio, FFmpeg 6.1 reports the furthest stream, so sound can lead the picture and a clip would be counted early. `frame=` counts encoded video frames only. It means encoded, not on disk; a batch's end is confirmed when it exits.
+**Disk:** a tiny-footage 4K test run inside WSL still dropped C: from 20 GB to 8 GB free (WSL swap plus Windows pagefile growth, from memory not file size). `wsl --shutdown` gave back the swap; the pagefile stays large until a reboot. Test progress logic in draft mode (480p) and shut WSL down afterwards.

@@ -544,6 +544,49 @@ def inject_silence_where_needed(
 AMF_FALLBACK_BATCHES = [0]
 
 
+class ClipCounter:
+    """#307: "N of M clips done" while the film is assembled.
+
+    A clip is done only when the encoded output has reached the END of that clip (its outgoing
+    transition included). The count never falls (a retried encode restarts its own clock), and
+    cards are not counted. Says nothing for a one-clip film.
+    """
+
+    def __init__(self, durations: list, cuts: list, kinds: list, emit) -> None:
+        self.ends = []
+        start = 0.0
+        for i, (dur, kind) in enumerate(zip(durations, kinds)):
+            if kind != "card":
+                self.ends.append(start + dur)
+            start += dur - (cuts[i] if i < len(cuts) else 0.0)
+        self.emit = emit  # takes the whole stage string
+        self.done = -1
+
+    def update_frames(self, frames: int, fps: float) -> None:
+        # half a frame of slack: clip ends need not fall on the frame grid
+        self.update((frames + 0.5) / fps)
+
+    def run_frames(self, first: int, length: int, fps: float):
+        """on_frame callback for one encode that covers film frames first .. first + length."""
+        return lambda frame: self.update_frames(first + min(frame, length), fps)
+
+    def stop(self) -> None:
+        """The film is being encoded again from the start: a count would now claim work that is
+        being redone, so clear the second line and stay quiet."""
+        self.ends = []
+        self.emit("Rendering")
+
+    def update(self, encoded_s: float) -> None:
+        total = len(self.ends)
+        if total < 2:
+            return
+        # 1 ms tolerance: float sums of durations, well under one frame.
+        done = max(self.done, sum(1 for end in self.ends if encoded_s >= end - 0.001))
+        if done != self.done:
+            self.done = done
+            self.emit(f"Rendering | {done} of {total} clips done")
+
+
 def _amf_run_with_fallback(
     cmd: list,
     fallback_cmd_fn,
@@ -554,6 +597,7 @@ def _amf_run_with_fallback(
     on_tick=None,
     total_duration_s=None,
     label: str = "",
+    on_frame=None,
 ) -> bool:
     """Run cmd; on AMF failure rebuild with libx264 and retry once (#282: testable core).
 
@@ -562,7 +606,8 @@ def _amf_run_with_fallback(
     error text (native crash), logs one extra WARNING naming it.
     """
     try:
-        ffmpeg_run_progress(cmd, on_tick, total_duration_s)
+        extra = {"on_frame": on_frame} if on_frame else {}
+        ffmpeg_run_progress(cmd, on_tick, total_duration_s, **extra)
         return False
     except RuntimeError as e:
         if not is_amf:
@@ -1194,6 +1239,10 @@ def run_pipeline(
     durations = [item_duration(it, _fps_float(target_fps_raw)) for it in items]
     audio_flags = [has_audio(p) for p in current_paths]
     t0 = time.time()
+    counter = ClipCounter(
+        durations, cut_plan.between_s, [it.kind for it in items],
+        lambda text: report_stage(text, step_key="render"),
+    )
 
     # Inject silence for any clips lacking audio (cards have no audio).
     current_paths, audio_flags = inject_silence_where_needed(
@@ -1230,7 +1279,7 @@ def run_pipeline(
     AMF_FALLBACK_BATCHES[0] = 0
     amf_fallback_batches = AMF_FALLBACK_BATCHES
 
-    def _run_with_amf_fallback(cmd: list, fallback_cmd_fn, on_tick=None, total_duration_s=None, label: str = "") -> bool:
+    def _run_with_amf_fallback(cmd: list, fallback_cmd_fn, on_tick=None, total_duration_s=None, label: str = "", on_frame=None) -> bool:
         """Run cmd; on AMF failure rebuild with libx264 and retry once.
 
         Returns True if this call fell back to libx264, False if it stayed on
@@ -1246,7 +1295,7 @@ def run_pipeline(
         return _amf_run_with_fallback(
             cmd, fallback_cmd_fn, is_amf=is_amf, fallback_flag=amf_fallback_flag,
             fallback_count=amf_fallback_batches, on_tick=on_tick,
-            total_duration_s=total_duration_s, label=label,
+            total_duration_s=total_duration_s, label=label, on_frame=on_frame,
         )
 
     # #121/#122: ANALYSIS emit below reads these -- computed once, ahead of
@@ -1447,14 +1496,21 @@ def run_pipeline(
                 bi + 1, len(plan), idxs, start, n_frames, g_start, g_end,
                 _mem_available_mb(),
             )
-            fell_back = _run_with_amf_fallback(
-                cmd, _fb_batch, label=f"batch {bi} transitions={bnames}"
-            )
-            encoder_outcome_by_idx[bi] = not fell_back
-            # #119: tick once per completed batch -- real progress, not a
-            # fake timer. Batches are the natural granularity for U1g; no
-            # frame-level tracking needed on top of this.
+            counter.update(g_start)
             _lo, _hi = checkpoints["cards"], checkpoints["render"]
+
+            def _batch_tick(frac, _bi=bi, _lo=_lo, _hi=_hi):
+                report(int(_lo + (_bi + frac) / progress["total"] * (_hi - _lo)))
+
+            _batch_frame = counter.run_frames(round(g_start * fps_f), n_frames, fps_f)
+
+            fell_back = _run_with_amf_fallback(
+                cmd, _fb_batch, on_tick=_batch_tick, total_duration_s=n_frames / fps_f,
+                label=f"batch {bi} transitions={bnames}", on_frame=_batch_frame
+            )
+            counter.update(g_end)
+            encoder_outcome_by_idx[bi] = not fell_back
+            # #119: a completed batch is always reported, with or without ticks inside it.
             report(int(_lo + (bi + 1) / progress["total"] * (_hi - _lo)))
             is_boundary = bi == 0 or bi == len(plan) - 1
             log.info(
@@ -1646,6 +1702,10 @@ def run_pipeline(
             # implicit invariant that a future BATCH_SIZE/gate change could
             # silently break.
             last_idx = len(seg_files) - 1
+            # #307: every clip is assembled by now; this pass is its own wait.
+            fades = ("opening and closing fades" if has_open and has_close
+                     else "opening fade" if has_open else "closing fade")
+            report_stage(f"Rendering | Adding the {fades}", step_key="render")
             if has_open and has_close and last_idx == 0:
                 _t0_br = time.time()
                 seg_files[0] = _boundary_reencode(0, is_open=True, is_close=True)
@@ -1816,6 +1876,7 @@ def run_pipeline(
                 exc_info=True,
             )
             did_batched = False
+            counter.stop()  # #307
 
     if not did_batched:
         # Monolithic single-graph path: small projects (<= BATCH_SIZE), the
@@ -1880,13 +1941,19 @@ def run_pipeline(
         progress_est_duration_s[0] = _multi_total_s
         _multi_lo, _multi_hi = checkpoints["cards"], checkpoints["render"]
 
+        _multi_frame = counter.run_frames(
+            0, round(_multi_total_s * _fps_float(target_fps_raw)), _fps_float(target_fps_raw))
+
         def _multi_tick(frac: float, _lo=_multi_lo, _hi=_multi_hi) -> None:
             report(int(_lo + frac * (_hi - _lo)))
 
+        counter.update(0.0)
+
         _run_with_amf_fallback(
             cmd, _fallback_multi, on_tick=_multi_tick, total_duration_s=_multi_total_s,
-            label="monolithic",
+            label="monolithic", on_frame=_multi_frame,
         )
+        counter.update(_multi_total_s)
 
     encoder_name = codec_args[1] if len(codec_args) > 1 else "libx264"
     render_s = time.time() - t0

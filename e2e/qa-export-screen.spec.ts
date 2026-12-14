@@ -1,5 +1,5 @@
 /**
- * qa-export-screen.spec.ts (#267) -- the export screen (ring, Prepare/Process/Finish bar, status card)
+ * qa-export-screen.spec.ts (#267) -- the export screen (ring, Prepare/Build/Sound bar, status card)
  * through a real export, with a mid-export reattach.
  *
  * Run it through the runner, never directly:   pnpm export-screen-check -- --clips <folder>
@@ -7,8 +7,8 @@
  * APPDATA/TMP/TEMP under C:\rcqa\<runid>) and sets RC_ES_CLIPS / RC_ES_OUT.
  *
  * What it proves: the phase bar follows the pipeline's own stages (never goes back, none current before the
- * first stage, ends at Finish), the old "Step N of M" text is gone, the detail toggle exists only while the
- * pipeline sends detail, leaving the Export tab mid-export and coming back reattaches with the phase and
+ * first stage, ends at Sound), the old "Step N of M" text is gone, each status line belongs to its step, counts
+ * never fall, the card never changes height, leaving the Export tab mid-export and coming back reattaches with the phase and
  * elapsed time restored, and the export still completes. Saves early / mid / reattached / done screenshots.
  * The stall warning is checked by shifting the page clock (no production change). The error view is the one the cancel-check reaches ("Export cancelled").
  */
@@ -134,10 +134,10 @@ describe("#267 export screen (ring + phase bar + card)", function () {
         const q = (id: string) => document.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
         return {
           pct: q("progress-pct")?.textContent ?? null, ringRole: q("progress-bar")?.getAttribute("role") ?? null,
-          label: q("stage-label")?.textContent ?? null, toggle: !!q("stage-detail-toggle"),
+          label: q("stage-label")?.textContent ?? null, second: q("stage-detail")?.textContent ?? null,
+          cardHeight: q("stage-label")?.parentElement?.offsetHeight ?? null,
           elapsed: q("elapsed-timer")?.textContent ?? null, stepCounter: !!q("step-counter"),
           steps: [0, 1, 2].map((i) => q(`phase-step-${i}`)?.getAttribute("data-state") ?? "-"),
-          note: q("still-working-note") ? getComputedStyle(q("still-working-note")!).opacity : null,
         };
       });
       const rank = (steps: string[]) => steps.reduce((m, s, i) => (s === "current" || s === "done" ? Math.max(m, i) : m), -1);
@@ -146,9 +146,9 @@ describe("#267 export screen (ring + phase bar + card)", function () {
       evidence.job = job1;
       const samples: any[] = [];
       const t0 = Date.now();
-      let lastKey = "", shotEarly = false, shotDetail = false, shotMid = false, reattached = false;
+      let lastKey = "", shotEarly = false, shotMid = false, reattached = false;
       let stallTried = false, stallResult: any = null;
-      let maxRank = -1, wentBack = false, sawNote = false, firstStageSeen = false, preStageOk = true;
+      let maxRank = -1, wentBack = false, firstStageSeen = false, preStageOk = true;
       await browser.waitUntil(async () => {
         if (await $('[data-testid="render-done"]').isExisting()) return true;
         const p = await probe().catch(() => null);
@@ -158,19 +158,13 @@ describe("#267 export screen (ring + phase bar + card)", function () {
         maxRank = Math.max(maxRank, r);
         if (r >= 0) firstStageSeen = true;
         if (!firstStageSeen && p.steps.some((s: string) => s !== "pending")) preStageOk = false;
-        if (p.note === "1") sawNote = true;
-        const key = `${p.steps.join(",")}|${p.label}|${p.toggle}`;
+        const key = `${p.steps.join(",")}|${p.label}|${p.second}`;
         if (key !== lastKey) { samples.push({ t: Math.round((Date.now() - t0) / 1000), ...p }); lastKey = key; }
         if (!shotEarly && Number(p.pct) >= 3) { await snap("early"); shotEarly = true; }
-        if (p.toggle && !shotDetail) {
-          await $('[data-testid="stage-detail-toggle"]').click().catch(() => {});
-          await browser.pause(300); await snap("early-detail-open"); shotDetail = true;
-          await $('[data-testid="stage-detail-toggle"]').click().catch(() => {});
-        }
         // Stall warning, no production change: run the page clock fast (x500) so the screen's own stall check
         // (Date.now() minus the last pipeline signal, polled every 30 s) trips even though live events keep arriving.
         // The DOM is read and the clock restored in the same call the moment the banner shows.
-        if (shotDetail && !stallTried && p.steps[0] === "current") {
+        if (shotEarly && !stallTried && p.steps[0] === "current") {
           stallTried = true;
           await browser.execute(() => { const real = Date.now.bind(Date); const t0 = real(); (window as any).__rcRealNow = real; Date.now = () => t0 + (real() - t0) * 500; });
           try {
@@ -187,7 +181,7 @@ describe("#267 export screen (ring + phase bar + card)", function () {
           await snap("stall");
         }
         if (!shotMid && p.steps[1] === "current" && Number(p.pct) >= 40) { await snap("mid"); shotMid = true; }
-        // Reattach: leave the Export tab for another tab and come back while the export is in its Process phase.
+        // Reattach: leave the Export tab for another tab and come back while the export is in its Build phase.
         if (shotMid && !reattached) {
           reattached = true;
           const before = await probe();
@@ -201,7 +195,7 @@ describe("#267 export screen (ring + phase bar + card)", function () {
           const after = await probe();
           await snap("reattached");
           evidence.reattach = { before, after, elapsedBeforeS: elapsedS(before.elapsed), elapsedAfterS: elapsedS(after.elapsed) };
-          // Process was current before leaving, so after coming back Prepare must be done and Process (or later) current.
+          // Build was current before leaving, so after coming back Prepare must be done and Build (or later) current.
           expect(after.steps[0]).toBe("done");
           expect(["current", "done"]).toContain(after.steps[1]);
           expect(elapsedS(after.elapsed)).toBeGreaterThanOrEqual(elapsedS(before.elapsed));   // timer continued, not reset
@@ -212,13 +206,29 @@ describe("#267 export screen (ring + phase bar + card)", function () {
       }, { timeout: 25 * 60_000, interval: 1500, timeoutMsg: "export did not finish" });
       await snap("done");
       evidence.samples = samples;
-      evidence.summary = { maxRank, wentBack, sawNote, preStageOk, reattached };
+      evidence.summary = { maxRank, wentBack, preStageOk, reattached };
       const end = await invoke<any>("get_job_cmd", { jobId: job1 });
       evidence.status = end.status;
       expect(end.status).toBe("done");
       expect(wentBack).toBe(false);          // the phase bar never moves backwards
       expect(preStageOk).toBe(true);         // nothing is marked before the first stage arrives
-      expect(maxRank).toBe(2);               // ends in Finish
+      expect(maxRank).toBe(2);               // ends in Sound
+      // #307: each line belongs to its step, counts never fall or pass their total, no layout shift.
+      const lines = [["Getting your clips ready", "Preparing your clips", "Trimming your clips"], ["Building your film"], ["Adding your music", "Balancing your sound"]];
+      const started = samples.filter((x) => rank(x.steps) >= 0);
+      expect(started.every((x) => lines[rank(x.steps)].includes(x.label))).toBe(true);
+      const last: Record<string, number> = {};
+      let countsOk = true;
+      for (const x of started) {
+        const m = /^(\d+) of (\d+)/.exec(x.second ?? "");
+        if (!m) continue;
+        if (Number(m[1]) < (last[x.label] ?? 0) || Number(m[1]) > Number(m[2])) countsOk = false;
+        last[x.label] = Number(m[1]);
+      }
+      expect(countsOk).toBe(true);
+      // the engine's clip count really reaches the screen
+      expect(samples.some((x) => x.label === "Building your film" && /clips done$/.test(x.second ?? ""))).toBe(true);
+      expect(new Set(samples.map((x) => x.cardHeight).filter((h) => h != null)).size).toBe(1);
       expect(reattached).toBe(true);
       evidence.stall = stallResult;
       expect(stallResult?.shown).toBe(true);

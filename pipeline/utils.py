@@ -104,7 +104,7 @@ def ffmpeg_run(cmd: list[str]) -> None:
         )
 
 
-def ffmpeg_run_progress(cmd: list[str], on_tick=None, total_duration_s: float | None = None) -> None:
+def ffmpeg_run_progress(cmd: list[str], on_tick=None, total_duration_s: float | None = None, on_frame=None) -> None:
     """Run an FFmpeg command like ffmpeg_run(), but stream `-progress pipe:1`
     output and call on_tick(fraction: float) as frames encode (#119).
 
@@ -144,6 +144,13 @@ def ffmpeg_run_progress(cmd: list[str], on_tick=None, total_duration_s: float | 
     try:
         for line in proc.stdout:
             line = line.strip()
+            # #307: encoded video frames. Unlike out_time, sound cannot run them ahead.
+            if on_frame and line.startswith("frame="):
+                try:
+                    on_frame(int(line.split("=", 1)[1]))
+                except Exception:
+                    pass  # never let a UX tick failure break the encode
+                continue
             if not line.startswith("out_time_us="):
                 continue
             try:

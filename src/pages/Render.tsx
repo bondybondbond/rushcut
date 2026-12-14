@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
-import { Check, Play, Folder, RotateCcw, ChevronDown } from "lucide-react";
+import { Check, Play, Folder, RotateCcw } from "lucide-react";
 import type { ProjectWithClips, JobConfig, PipelineProgressEvent, Job } from "@/types/project";
 import { EditorShell } from "@/components/EditorShell";
 import { useConfiguredTabs } from "@/hooks/useConfiguredTabs";
@@ -15,7 +15,7 @@ import { getRenderPref, setRenderPref, removeRenderPref } from "@/utils/renderSt
 import { absoluteDateTime } from "@/utils/timeAgo";
 import { upgradeNoticeText } from "@/utils/upgradeNotice";
 import { resLabel, durationLabel, formatFileSize } from "@/utils/jobMeta";
-import { PHASES, phaseOf } from "@/utils/exportPhase";
+import { PHASES, phaseOf, statusLines } from "@/utils/exportPhase";
 
 // T5: metadata shown on the film/done view. `iso` is the render timestamp,
 // `analysisDuration` is the pipeline-reported duration used only as a fallback
@@ -54,19 +54,6 @@ function fmtDuration(sec: number): string {
 // T5: render situation returned by get_render_status_cmd.
 type RenderStatusResult = { active_job: Job | null; latest_render: Job | null };
 
-const STAGE_LABELS: Record<string, string> = {
-  normalise:    "Normalising clips...",
-  silence_trim: "Trimming silence...",
-  zoom:         "Applying zoom...",
-  cards:        "Adding title cards...",
-  render:       "Building transitions...",
-  music:        "Mixing music...",
-  loudnorm:     "Loudness normalisation...",
-  // #265: pipeline/render.py sends the DISPLAY TEXT "Rendering" for the whole-film encode
-  // step (clips + transitions + zoom + cards in one pass), never the bare key above.
-  Rendering:    "Assembling your film...",
-};
-
 // #262: backend error strings (Rust/pipeline) still say "render"; show them as "export".
 // Display only: comparisons elsewhere use the raw string.
 function exportWording(msg: string | null): string | null {
@@ -75,15 +62,6 @@ function exportWording(msg: string | null): string | null {
     .replace(/\bRendering\b/g, "Exporting").replace(/\brendering\b/g, "exporting")
     .replace(/\bRendered\b/g, "Exported").replace(/\brendered\b/g, "exported")
     .replace(/\bRender\b/g, "Export").replace(/\brender\b/g, "export");
-}
-
-// #191: the pipeline may send "primary | detail" in one STAGE string (no event/DB contract
-// change). Split FIRST so the STAGE_LABELS lookup still sees bare keys like "zoom".
-const STAGE_DETAIL_SEP = " | ";
-function splitStage(raw: string): { primary: string; detail: string | null } {
-  const at = raw.indexOf(STAGE_DETAIL_SEP);
-  if (at < 0) return { primary: raw, detail: null };
-  return { primary: raw.slice(0, at), detail: raw.slice(at + STAGE_DETAIL_SEP.length) || null };
 }
 
 // #267: circular progress. `progress-bar` marks the ring root (specs use it as the "export UI
@@ -119,33 +97,16 @@ function ProgressRing({ pct, pulsing, elapsed }: { pct: number; pulsing: boolean
   );
 }
 
-// #268: the pipeline emits the "cards" stage and the "Mixing music" label on every export. The
-// display (not the pipeline contract) decides whether they describe real work: cards need at
-// least one non-blank card, music needs a chosen mood. Same predicates as pipeline/render.py
-// (cards_active / music_on), read from the same saved prefs buildJobConfig() sent at start.
-function stageLabel(stage: string, projectId?: string): string {
-  const { primary, detail } = splitStage(stage);
-  if (projectId && (primary === "cards" || primary === "Mixing music" || primary === "zoom")) {
-    const cfg = buildJobConfig(projectId);
-    // #269: "zoom" is emitted on every export; zoom_active in pipeline/render.py = any in-film clip
-    // with zoom_mode set and not "none", or the global config.zoom. The stall-timer extension reads
-    // the RAW event stage, so hiding the label here does not affect it.
-    if (primary === "zoom") {
-      const clips = projectCache.get(projectId)?.clips ?? [];
-      const zoomOn = !!cfg.zoom || clips.some((c) => c.include === 1 && c.zoom_mode && c.zoom_mode !== "none");
-      if (!zoomOn) return "";
-    }
-    if (primary === "cards" && !cfg.cards.some((c) => (c.text ?? "").trim())) return "";
-    const musicOn = !!cfg.music_mood && cfg.music_mood !== "none"
-      && !(cfg.music_mood === "custom" && !cfg.custom_music_path);
-    if (primary === "Mixing music" && !musicOn) {
-      return "Adjusting audio levels...";
-    }
-  }
-  // #265: exportWording() is a safety net on the PRIMARY label only. The detail line is left
-  // as the pipeline sends it: what technical words belong there is #267's decision.
-  const mapped = exportWording(STAGE_LABELS[primary] ?? primary) ?? primary;
-  return detail ? `${mapped}${STAGE_DETAIL_SEP}${detail}` : mapped;
+// #268/#307: the words come from exportPhase.ts. Music is the only film fact they need: the pipeline
+// sends "Mixing music" on every export. Same predicate as pipeline/render.py's music_on, read from the
+// same saved prefs buildJobConfig() sent at start.
+type StatusLines = { line: string; second: string };
+const STARTING: StatusLines = { line: "Getting your clips ready", second: "" };
+function stageStatus(raw: string, projectId?: string): StatusLines | null {
+  const cfg = projectId ? buildJobConfig(projectId) : null;
+  const musicOn = !!cfg?.music_mood && cfg.music_mood !== "none"
+    && !(cfg.music_mood === "custom" && !cfg.custom_music_path);
+  return statusLines(raw, musicOn);
 }
 
 type Phase = "ready" | "starting" | "rendering" | "done" | "error";
@@ -172,12 +133,7 @@ export default function Render() {
   const [upgradeNames, setUpgradeNames] = useState<string[]>([]);
   const [jobId, setJobId] = useState<string | null>(null);
   const [progress, setProgress] = useState(0);
-  const [stage, setStage] = useState("Starting up the magic...");
-  // #191: click-to-expand second status line; per-view only, never persisted.
-  const [detailOpen, setDetailOpen] = useState(false);
-  const { primary: stagePrimary, detail: stageDetail } = splitStage(stage);
-  // #267: an expanded detail belongs to the stage it was opened on; a new stage starts collapsed.
-  useEffect(() => { setDetailOpen(false); }, [stagePrimary]);
+  const [status, setStatus] = useState<StatusLines>(STARTING);
   // #267: highest phase seen so far (monotonic; -1 = no stage event yet). Replaces the #142
   // "Step N of M" text (its event fields and DB columns are untouched).
   const [phaseIdx, setPhaseIdx] = useState(-1);
@@ -280,18 +236,6 @@ export default function Render() {
   // reading proxy files from the slow WSL /mnt/c mount). Cleared by the same
   // progress/stage listeners that already reset lastProgressAtRef.
   const [barPulsing, setBarPulsing] = useState(false);
-  // #141: delays hiding the "still working" note's `invisible` class until the
-  // opacity fade-out finishes, so the note fades smoothly instead of vanishing
-  // the instant barPulsing flips false. Appearing needs no delay (sync true).
-  const [noteVisible, setNoteVisible] = useState(false);
-  useEffect(() => {
-    if (barPulsing) {
-      setNoteVisible(true);
-      return;
-    }
-    const t = setTimeout(() => setNoteVisible(false), 500);
-    return () => clearTimeout(t);
-  }, [barPulsing]);
   // U4f: stage-aware stall threshold. The cold zoom stage emits one STAGE:zoom then
   // encodes silently (no PROGRESS) for up to ~7 min on a large project, which trips a
   // fixed 360s threshold falsely. On STAGE:zoom we extend this to 1 min/clip
@@ -400,8 +344,7 @@ export default function Render() {
         outputDir,
       });
       setJobId(newJobId);
-      setStage("Starting up the magic...");
-      setDetailOpen(false);
+      setStatus(STARTING);
       setProgress(0);
       // #267: a fresh render has seen no phase yet.
       setPhaseIdx(-1);
@@ -503,8 +446,7 @@ export default function Render() {
     videoLoadedRef.current = false;
     setJobId(null);
     setProgress(0);
-    setStage("Starting up the magic...");
-    setDetailOpen(false);
+    setStatus(STARTING);
     // #267: a subsequent render starts with no phase seen.
     setPhaseIdx(-1);
     setErrorMsg(null);
@@ -578,10 +520,8 @@ export default function Render() {
         removeRenderPref(`rc_render_pending_${projectId}`);
         setProgress(status.active_job.progress_pct);
         setJobId(status.active_job.id);
-        // stageLabel("") returns "" (raw-string fallthrough), so || keeps a
-        // human label only when stage is genuinely unknown (job started, no
-        // STAGE: line emitted yet).
-        setStage(stageLabel(status.active_job.current_stage ?? "", projectId) || "Starting up...");
+        // An unknown or empty stage (job started, no STAGE: line yet) keeps the starting words.
+        setStatus(stageStatus(status.active_job.current_stage ?? "", projectId) ?? STARTING);
         // #267: seed the phase from the persisted raw stage (earlier phases show done only
         // because a later stage is present).
         setPhaseIdx(phaseOf(status.active_job.current_stage ?? "") ?? -1);
@@ -669,12 +609,11 @@ export default function Render() {
 
     const unlistenStage = listen<{ jobId: string; stage: string; stepIndex?: number | null; stepTotal?: number | null }>("pipeline-stage", (event) => {
       if (event.payload.jobId !== jobId) return;
-      const nextLabel = stageLabel(event.payload.stage, projectId);
-      // #268: "" = a stage that does no work for this film (no cards): leave the label
-      // untouched.
-      if (nextLabel) setStage(nextLabel);
-      // #267: the phase follows the RAW stage, so a hidden no-work stage (no zoom) still
-      // moves the bar on. Monotonic; an unrecognised stage leaves it unchanged.
+      const next = stageStatus(event.payload.stage, projectId);
+      // An unrecognised stage leaves the words as they are.
+      if (next) setStatus(next);
+      // #267: the phase follows the RAW stage, so words and bar come from the
+      // same string. Monotonic; an unrecognised stage leaves it unchanged.
       const ph = phaseOf(event.payload.stage);
       if (ph != null) setPhaseIdx((cur) => Math.max(cur, ph));
       resetActivityTimer();
@@ -997,8 +936,8 @@ export default function Render() {
                 <span className="inline-block w-5 h-5 border-2 border-[#FF8A65] border-t-transparent rounded-full animate-spin flex-shrink-0" />
                 <span className="text-sm text-[#a3a3a3]">
                   {preparing && proxyTotal > 0
-                    ? `Optimising clips for playback... ${proxyReady}/${proxyTotal} ready`
-                    : "Preparing your film..."}
+                    ? `Getting your clips ready... ${proxyReady} of ${proxyTotal} ready`
+                    : "Getting your clips ready"}
                 </span>
               </div>
               {preparing && proxyTotal > 0 && (
@@ -1055,50 +994,15 @@ export default function Render() {
                 })}
               </div>
 
-              {/* Status card: the #191/#265/#268/#269 text. The whole row toggles the detail,
-                  but only when the pipeline sent one -- otherwise it is a plain row (nothing
-                  faked). still-working-note stays mounted (opacity only) so nothing reflows (#141). */}
+              {/* Status card (#307): the status line, plus a second line only when it adds information.
+                  The second line stays mounted so nothing moves when it fills or empties. */}
               <div className="rounded-[10px] border border-white/[0.07] bg-[#1a1a1a] px-4 py-3">
-                {(() => {
-                  const row = (
-                    <>
-                      <span className="min-w-0 flex-1 text-left">
-                        <span data-testid="stage-label" className="block text-[15px] font-semibold text-[#e5e5e5] truncate" title={stagePrimary}>
-                          {stagePrimary}
-                        </span>
-                        <span
-                          data-testid="still-working-note"
-                          aria-hidden={!barPulsing}
-                          className={`block italic text-xs text-[#a3a3a3] transition-opacity duration-500 motion-reduce:transition-none ${
-                            barPulsing ? "opacity-100" : "opacity-0"
-                          } ${noteVisible ? "visible" : "invisible"}`}
-                        >
-                          Still working
-                        </span>
-                      </span>
-                      {stageDetail && (
-                        <ChevronDown className={`w-4 h-4 shrink-0 text-[#a3a3a3] transition-transform duration-200 motion-reduce:transition-none ${detailOpen ? "rotate-180" : ""}`} aria-hidden="true" />
-                      )}
-                    </>
-                  );
-                  return stageDetail ? (
-                    <button
-                      type="button"
-                      data-testid="stage-detail-toggle"
-                      aria-expanded={detailOpen}
-                      aria-label={detailOpen ? "Hide status details" : "Show status details"}
-                      onClick={() => setDetailOpen((o) => !o)}
-                      className="flex w-full items-center gap-3 cursor-pointer"
-                    >
-                      {row}
-                    </button>
-                  ) : (
-                    <div className="flex w-full items-center gap-3">{row}</div>
-                  );
-                })()}
-                {detailOpen && stageDetail && (
-                  <p data-testid="stage-detail" className="mt-2 border-t border-white/[0.07] pt-2 text-xs text-[#a3a3a3]">{stageDetail}</p>
-                )}
+                <span data-testid="stage-label" className="block text-[15px] font-semibold text-[#e5e5e5] truncate" title={status.line}>
+                  {status.line}
+                </span>
+                <span data-testid="stage-detail" className="block min-h-4 text-xs text-[#a3a3a3] truncate">
+                  {status.second}
+                </span>
               </div>
 
               {/* U4g: cancel the in-flight render. Secondary/destructive style
