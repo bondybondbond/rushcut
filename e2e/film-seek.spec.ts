@@ -201,8 +201,8 @@ async function waitStripReady() {
   }, { timeout: 15_000, interval: 250, timeoutMsg: "filmstrip never laid out" });
 }
 
-async function clickFrac(f: number) {
-  await browser.execute((frac: number) => {
+async function clickFrac(f: number, label?: string) {
+  await browser.execute((frac: number, lbl: string | null) => {
     const track = document.querySelector('[data-testid="sticky-filmstrip"] > div') as HTMLElement;
     const inner = track.firstElementChild as HTMLElement;
     const r = track.getBoundingClientRect();
@@ -210,13 +210,14 @@ async function clickFrac(f: number) {
     track.scrollLeft = Math.max(0, contentX - r.width / 2);
     const x = Math.round(r.left + contentX - track.scrollLeft);
     const y = Math.round(r.top + r.height * 0.7);
+    if (lbl) ((window as unknown as { __rec: unknown[] }).__rec).push({ mark: lbl, t: performance.now() });
     track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: y }));
-  }, f);
+  }, f, label ?? null);
 }
 
 /** Click the middle of the (single) card tile on the strip. */
-async function clickCard() {
-  await browser.execute(() => {
+async function clickCard(label?: string) {
+  await browser.execute((lbl: string | null) => {
     const track = document.querySelector('[data-testid="sticky-filmstrip"] > div') as HTMLElement;
     const card = document.querySelector('[data-testid^="filmstrip-card-"]') as HTMLElement;
     const tr = track.getBoundingClientRect();
@@ -227,13 +228,14 @@ async function clickCard() {
     }
     const x = Math.round(cr.left + cr.width / 2);
     const y = Math.round(tr.top + tr.height * 0.7);
+    if (lbl) ((window as unknown as { __rec: unknown[] }).__rec).push({ mark: lbl, t: performance.now() });
     track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: y }));
-  });
+  }, label ?? null);
 }
 
 /** Click `deltaMs` ahead of the current needle, staying in the same clip. */
-async function clickAheadOfNeedle(deltaMs: number) {
-  await browser.execute((d: number) => {
+async function clickAheadOfNeedle(deltaMs: number, label?: string) {
+  await browser.execute((d: number, lbl: string | null) => {
     const track = document.querySelector('[data-testid="sticky-filmstrip"] > div') as HTMLElement;
     const head = document.querySelector('[data-testid="filmstrip-playhead"]') as HTMLElement;
     const ms = Number(head.getAttribute("data-film-ms"));
@@ -241,8 +243,9 @@ async function clickAheadOfNeedle(deltaMs: number) {
     const hr = head.getBoundingClientRect();
     const pxPerMs = (hr.left - tr.left + track.scrollLeft) / Math.max(1, ms);
     const x = Math.round(hr.left + pxPerMs * d);
+    if (lbl) ((window as unknown as { __rec: unknown[] }).__rec).push({ mark: lbl, t: performance.now() });
     track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: Math.round(tr.top + tr.height * 0.7) }));
-  }, deltaMs);
+  }, deltaMs, label ?? null);
 }
 
 /** In-page wait until the visible clip is at/after `mediaMs`, then click at fraction f. Returns false on timeout. */
@@ -470,19 +473,16 @@ describe("#278 seek during playback (film timeline)", () => {
 
       it("forward cross-clip seek during playback lands at the click and keeps playing", async () => {
         await startPlayback(screen, 2000);
-        await mark("click");
-        await clickFrac(0.5); // ~15 s into a ~25 s film
+        await clickFrac(0.5, "click"); // ~15 s into a ~25 s film
         await browser.pause(5500);
         assertSeekLands(`${screen} forward`, await readRec(), { music });
       });
 
       it("backward cross-clip seek during playback lands at the click and keeps playing", async () => {
         await startPlayback(screen, 1500);
-        await mark("pre");
-        await clickFrac(0.55); // first move ahead, let it land
+        await clickFrac(0.55, "pre"); // first move ahead, let it land
         await browser.pause(4500);
-        await mark("click");
-        await clickFrac(0.12);
+        await clickFrac(0.12, "click");
         await browser.pause(5500);
         assertSeekLands(`${screen} backward`, await readRec(), { music });
       });
@@ -515,11 +515,9 @@ describe("#278 seek during playback (film timeline)", () => {
 
       it("rapid re-seek: the last click wins and nothing from the first target shows", async () => {
         await startPlayback(screen, 1800);
-        await mark("pre");
-        await clickFrac(0.3);   // first target (a middle clip)
+        await clickFrac(0.3, "pre");   // first target (a middle clip)
         await browser.pause(10);
-        await mark("click");
-        await clickFrac(0.55);  // second target, before the first appeared
+        await clickFrac(0.55, "click");  // second target, before the first appeared
         await browser.pause(5500);
         const rec = await readRec();
         trace(`${screen} rapid`, rec);
@@ -550,8 +548,7 @@ describe("#278 seek during playback (film timeline)", () => {
 
       it("same-clip seek keeps working; pausing during a pending seek stays paused", async () => {
         await startPlayback(screen, 1200);
-        await mark("click");
-        await clickAheadOfNeedle(1200);
+        await clickAheadOfNeedle(1200, "click");
         await browser.pause(2500);
         let rec = await readRec();
         trace(`${screen} same-clip`, rec);
@@ -566,8 +563,7 @@ describe("#278 seek during playback (film timeline)", () => {
         expect(same.rows[same.rows.length - 1].film - same.target).toBeGreaterThan(900); // still playing
 
         // pause during a pending cross-clip seek
-        await mark("click2");
-        await clickFrac(0.5);
+        await clickFrac(0.5, "click2");
         await browser.pause(150);
         await pressPlayPause(screen); // pause while the clicked clip is loading
         await mark("paused");
@@ -593,8 +589,7 @@ describe("#278 seek during playback (film timeline)", () => {
 
       it("baseline (log only): natural play through the card, needle seam", async () => {
         await startPlayback(screen, 300);
-        await mark("click");
-        await clickFrac(0.3); // ~9 s: just before the card
+        await clickFrac(0.3, "click"); // ~9 s: just before the card
         await browser.pause(10500);
         const rec = await readRec();
         const a = analyseSeek(rec, "click");
@@ -603,8 +598,7 @@ describe("#278 seek during playback (film timeline)", () => {
 
       it("a seek onto the card during playback plays through it into the next clip (4)", async () => {
         await startPlayback(screen, 1500);
-        await mark("click");
-        await clickCard();
+        await clickCard("click");
         await browser.pause(9000);
         const rec = await readRec();
         trace(`${screen} card`, rec);
@@ -653,9 +647,8 @@ describe("#278 seek during playback (film timeline)", () => {
       await openScreen(broken.id, screen);
       await startRecorder();
       await startPlayback(screen, 1800);
-      await mark("click");
       // cut 2 of 5 sits around the middle of the strip
-      await clickFrac(0.45);
+      await clickFrac(0.45, "click");
       await browser.pause(8000);
       const rec = await readRec();
       await stopRecorder();
@@ -775,8 +768,7 @@ describe("#278 seek during playback (film timeline)", () => {
     it("a seek during the first load takes over; the entry load does not reveal over it", async () => {
       await enterFilmAndPress("seeked", 1500, 300);
       await browser.pause(200);
-      await mark("click");
-      await clickFrac(0.5);
+      await clickFrac(0.5, "click");
       await browser.pause(5000);
       const rec = await readRec();
       const a = analyseSeek(rec, "click");
@@ -794,8 +786,7 @@ describe("#278 seek during playback (film timeline)", () => {
     it("#318 a paused seek during the first load shows the clicked clip, not clip 0", async () => {
       await enterFilmAndPress("seeked", 1500, 300, false);
       await browser.pause(200);
-      await mark("click");
-      await clickFrac(0.5);
+      await clickFrac(0.5, "click");
       await browser.pause(4000);
       const rec = await readRec();
       const a = analyseSeek(rec, "click");
@@ -816,8 +807,7 @@ describe("#278 seek during playback (film timeline)", () => {
     it("#318 a click after 5 s of a slow first load still takes over", async () => {
       await enterFilmAndPress("seeked", 7000, 300, false);
       await browser.pause(5300);
-      await mark("click");
-      await clickFrac(0.5);
+      await clickFrac(0.5, "click");
       await browser.pause(9500);
       const rec = await readRec();
       const a = analyseSeek(rec, "click");
@@ -840,8 +830,7 @@ describe("#278 seek during playback (film timeline)", () => {
     it("#318 a seek into clip 0 during the first load plays from the click", async () => {
       await enterFilmAndPress("seeked", 1500, 300);
       await browser.pause(200);
-      await mark("click");
-      await clickFrac(0.05);
+      await clickFrac(0.05, "click");
       await browser.pause(5000);
       const rec = await readRec();
       const a = analyseSeek(rec, "click");

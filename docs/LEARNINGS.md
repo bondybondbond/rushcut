@@ -230,6 +230,14 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 
 ---
 
+## E2E — record a timing mark in the same in-page step as the action it times (#310)
+
+**Problem:** `film-seek` set its "click" mark with one `browser.execute` and dispatched the click with the next, then read the needle 120 ms after the mark. Under load the gap between the two WebDriver calls passed 120 ms, so the test read the needle before the click: "the click barely moves the needle" (e.g. 19985 -> 20142, real jump to 3701 about 226 ms later). It looked like a Sound product defect for two days.
+**Solution:** push the mark inside the same in-page callback, right before `dispatchEvent` (the click helpers take an optional label). Marks before WebDriver button clicks (Play, Pause) still carry this gap.
+**Context:** any spec that times app behaviour from a mark. Also assert the test's precondition (picture playing at the click): on slow 4K first loads the "seek during playback" cases silently test the first-load path instead (#326).
+
+---
+
 ## E2E — msedgedriver pinned version can drift out from under WebView2/Edge auto-update
 
 **Problem:** `pnpm test:e2e` failed with `session not created: This version of Microsoft Edge WebDriver only supports Microsoft Edge version 148. Current browser version is 150.0.4078.48` — the msedgedriver binary at `C:\Users\<you>\.cargo\bin\msedgedriver.exe` (hardcoded path in `wdio.conf.ts`, not npm-managed) is pinned to whatever version was downloaded once; Windows auto-updates the system Edge/WebView2 runtime independently and silently drifts ahead of it. Not caused by any app code change — pure environment drift between sessions.
