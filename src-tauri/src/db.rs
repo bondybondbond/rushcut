@@ -600,6 +600,56 @@ pub fn claim_clip_for_encoding(clip_id: &str) -> Result<bool, rusqlite::Error> {
     Ok(rows == 1)
 }
 
+/// [#327] Keep a live claim alive while a background encode is held (suspended or waiting to
+/// start): claims older than 900 s are treated as dead by the startup reset. Touches only a
+/// row that is still 'encoding'; returns whether a row was refreshed.
+pub fn refresh_encoding_claim(clip_id: &str) -> Result<bool, rusqlite::Error> {
+    let conn = Connection::open(db_path())?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    refresh_encoding_claim_on(&conn, clip_id)
+}
+
+fn refresh_encoding_claim_on(conn: &Connection, clip_id: &str) -> Result<bool, rusqlite::Error> {
+    let rows = conn.execute(
+        "UPDATE clips SET proxy_claimed_at = CAST(strftime('%s','now') AS INTEGER)
+         WHERE id = ?1 AND proxy_status = 'encoding'",
+        params![clip_id],
+    )?;
+    Ok(rows == 1)
+}
+
+#[cfg(test)]
+mod refresh_claim_tests {
+    use super::refresh_encoding_claim_on;
+    use rusqlite::Connection;
+
+    #[test]
+    fn refresh_touches_only_encoding_rows() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE clips (id TEXT PRIMARY KEY, proxy_status TEXT, proxy_claimed_at INTEGER);
+             INSERT INTO clips VALUES ('enc','encoding',1000);
+             INSERT INTO clips VALUES ('done','done',1000);
+             INSERT INTO clips VALUES ('queued','queued',1000);
+             INSERT INTO clips VALUES ('nul',NULL,NULL);",
+        ).unwrap();
+        assert!(refresh_encoding_claim_on(&c, "enc").unwrap());
+        assert!(!refresh_encoding_claim_on(&c, "done").unwrap());
+        assert!(!refresh_encoding_claim_on(&c, "queued").unwrap());
+        assert!(!refresh_encoding_claim_on(&c, "nul").unwrap());
+        assert!(!refresh_encoding_claim_on(&c, "missing").unwrap());
+        let at = |id: &str| -> Option<i64> {
+            c.query_row("SELECT proxy_claimed_at FROM clips WHERE id=?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert!(at("enc").unwrap() > 1_000_000, "encoding row refreshed to now");
+        assert_eq!(at("done"), Some(1000));
+        assert_eq!(at("queued"), Some(1000));
+        assert_eq!(at("nul"), None);
+        let st: String = c.query_row("SELECT proxy_status FROM clips WHERE id='enc'", [], |r| r.get(0)).unwrap();
+        assert_eq!(st, "encoding", "status untouched");
+    }
+}
+
 /// Batch S2: reset stale 'encoding' claims for a project back to NULL.
 /// Called once at the start of the FIRST batch for a project (before the
 /// concurrency guard is set) to recover from a previous crashed session.

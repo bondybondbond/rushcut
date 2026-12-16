@@ -206,7 +206,8 @@ describe("Trim a cut in Film view (#42)", () => {
 
   it("a later media pass (as when leaving Trim) keeps the trimmed cut's own picture", async () => {
     await invokeCmd("generate_proxies_cmd", { projectId, allClips: true });
-    // The pass re-extracts every row's picture (a few seconds per 4K row).
+    // The pass only takes pictures for rows that need one (none, old full-size, or a cut still
+    // wearing its source's); this is a wait long enough for it to finish either way.
     await browser.pause(25_000);
     const r = await rows(projectId);
     const afterPass = r[B].thumbnail_data;

@@ -46,6 +46,9 @@ function diagLog(line: string) {
   invoke("diag_log_cmd", { line }).catch(() => {});
 }
 
+// Pending "leave Trimmer" timers by project (see the unmount effect in Trimmer).
+const pendingLeaveTimers = new Map<string, number>();
+
 export default function Trimmer() {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
@@ -246,9 +249,11 @@ export default function Trimmer() {
           setOutMs(firstSource.out_ms ?? firstSource.duration_ms);
           setCurrentMs(firstSource.in_ms ?? 0);
         }
-        const anyWork = data.clips.some((c) => !c.thumbnail_data || !c.waveform_data);
+        const anyWork = data.clips.some((c) => !c.thumbnail_data || (c.has_audio && !c.waveform_data));
         if (anyWork) {
-          invoke("generate_proxies_cmd", { projectId }).catch(() => {});
+          // lowPriority: Upload's own low-priority batch may still be running; a normal-priority
+          // call would join it with two more encoders while the user trims (#327).
+          invoke("generate_proxies_cmd", { projectId, lowPriority: true }).catch(() => {});
         }
       })
       .catch(() => {})
@@ -259,14 +264,50 @@ export default function Trimmer() {
   // On unmount (user leaves Trimmer by any path — bottom tab, Home, back),
   // fire-and-forget generate_proxies_cmd with lowPriority. Rust selects only
   // include=1 clips with proxy_status != 'done' — JS sends no clip list.
-  // React StrictMode double-mounts in dev; existing Arc<Mutex<HashSet>> guard
-  // de-dupes per-project concurrency, so double-call is harmless.
+  // React StrictMode (dev builds) mounts, unmounts and remounts, so a cleanup that calls straight
+  // away fired on every open. The call is deferred 200 ms and cancelled if the effect runs again
+  // for the same project; a real leave still invokes it once.
   useEffect(() => {
     if (!projectId) return;
+    const pending = pendingLeaveTimers.get(projectId);
+    if (pending !== undefined) {
+      window.clearTimeout(pending);
+      pendingLeaveTimers.delete(projectId);
+    }
     return () => {
-      invoke("generate_proxies_cmd", { projectId, lowPriority: true }).catch(() => {});
+      const timer = window.setTimeout(() => {
+        pendingLeaveTimers.delete(projectId);
+        invoke("generate_proxies_cmd", { projectId, lowPriority: true }).catch(() => {});
+      }, 200);
+      pendingLeaveTimers.set(projectId, timer);
     };
   }, [projectId]);
+
+  // #327: while anything plays or seeks here, ask Rust to hold background media work (proxy
+  // encodes are suspended, thumbnails and waveforms wait). The hold lapses by itself 3 s after
+  // the last message, so nothing is sent after a pause. Sends are throttled to one per 500 ms.
+  useEffect(() => {
+    let lastSent = 0;
+    const send = (active: boolean) => {
+      const now = Date.now();
+      if (active && now - lastSent < 500) return;
+      lastSent = now;
+      invoke("hold_background_work_cmd", { active }).catch(() => {});
+    };
+    const onMediaEvent = (e: Event) => { if (e.target instanceof HTMLVideoElement) send(true); };
+    const types = ["play", "playing", "seeking"];
+    types.forEach((t) => document.addEventListener(t, onMediaEvent, true));
+    const timer = window.setInterval(() => {
+      const videoPlaying = Array.from(document.querySelectorAll("video")).some((v) => !v.paused && !v.ended && !v.error);
+      if (videoPlaying || isPlayingRef.current || trimDragRef.current) send(true);
+    }, 1000);
+    return () => {
+      types.forEach((t) => document.removeEventListener(t, onMediaEvent, true));
+      window.clearInterval(timer);
+      lastSent = 0;
+      send(false);
+    };
+  }, []);
 
   useEffect(() => {
     if (!projectId) return;

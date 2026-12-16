@@ -26,6 +26,7 @@
     "test:e2e:qa:cardadd": "pnpm exec wdio run wdio.qa.conf.ts --spec e2e/qa-isolation.spec.ts --spec e2e/card-add.spec.ts",
     "test:e2e:qa:trimcut": "pnpm exec wdio run wdio.qa.conf.ts --spec e2e/qa-isolation.spec.ts --spec e2e/trim-cut.spec.ts",
     "test:e2e:qa:trimfilm": "pnpm exec wdio run wdio.qa.conf.ts --spec e2e/qa-isolation.spec.ts --spec e2e/trim-film.spec.ts",
+    "test:e2e:qa:media": "pnpm exec wdio run wdio.qa.conf.ts --spec e2e/qa-isolation.spec.ts --spec e2e/media-pass.spec.ts",
     "accept": "tsx e2e/run-acceptance.ts",
     "cancel-check": "tsx e2e/run-cancel-check.ts",
     "export-screen-check": "tsx e2e/run-export-screen-check.ts"

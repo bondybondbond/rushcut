@@ -11,7 +11,7 @@ use db::{
     delete_setting, get_all_settings, migrate_render_prefs,
     has_4k_clips, insert_clip, insert_job, insert_project, list_projects, rename_project,
     claim_clip_for_encoding, reset_all_encoding_claims, reset_done_with_missing_proxy, reset_stale_encoding_claims, reorder_clips, set_clip_proxy_status,
-    set_proxy_for_all_clips_with_path, update_clip_review, update_clip_trim, get_clip_in_ms,
+    set_proxy_for_all_clips_with_path, refresh_encoding_claim, update_clip_review, update_clip_trim, get_clip_in_ms,
     update_clip_thumbnail, update_clip_volume, update_clip_waveform, update_job_analysis,
     update_job_done, update_job_error, update_job_progress, update_job_stage, Clip, ClipMeta, Job, ProjectSummary,
     ProjectWithClips,
@@ -216,7 +216,7 @@ fn probe_single_file(path: &std::path::Path) -> Result<ClipMeta, String> {
     let duration_s = stream_dur.or(format_dur).unwrap_or(0.0);
     let duration_ms = (duration_s * 1000.0) as i64;
 
-    let thumbnail_data = extract_thumbnail_piped(&path_str, 1.0);
+    let thumbnail_data = extract_source_thumbnail(&path_str, duration_ms, false);
 
     let filename = path.file_name()
         .and_then(|n| n.to_str())
@@ -236,27 +236,74 @@ fn probe_single_file(path: &std::path::Path) -> Result<ClipMeta, String> {
     })
 }
 
-/// Extract a JPEG thumbnail frame at `seek_secs` seek, piped to stdout, returned as a data URI.
-/// Uses -map 0:v:0 to skip DJI embedded MJPEG thumbnail in stream 1.
-fn extract_thumbnail_piped(src: &str, seek_secs: f64) -> Option<String> {
-    let seek = format!("{:.3}", seek_secs.max(0.0));
-    let output = std::process::Command::new(ffmpeg_exe())
-        .args([
-            "-ss", &seek,
-            "-i", src,
-            "-map", "0:v:0",
-            "-frames:v", "1",
-            "-q:v", "5",
-            "-vf", "scale=320:-1",
-            "-f", "image2pipe",
-            "-vcodec", "mjpeg",
-            "-",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+/// Windows: run a child at BELOW_NORMAL_PRIORITY_CLASS so foreground playback can preempt it.
+fn set_below_normal_priority(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x00004000;
+        cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
 
+/// [#327] Run one short ffmpeg call and collect its output. With `hold`, wait (200 ms steps)
+/// while the Trim screen is playing, right before the spawn. The child is put in the same
+/// kill-on-close job as the proxy encodes (a failure is logged and the call carries on). Never
+/// suspended: these calls are short.
+fn run_bg_helper(cmd: std::process::Command, hold: bool) -> std::io::Result<std::process::Output> {
+    run_bg_helper_in(cmd, hold, bg_job())
+}
+
+fn run_bg_helper_in(mut cmd: std::process::Command, hold: bool, job: Option<&KillJob>) -> std::io::Result<std::process::Output> {
+    if hold {
+        wait_while_background_held(std::time::Duration::from_millis(200));
+    }
+    let child = cmd.spawn()?;
+    if let Some(job) = job {
+        if let Err(e) = job.assign(&child) {
+            proxy_bg_log(&format!("[PROXY_BG] helper-job-assign-failed pid={} err={} (runs outside the job)", child.id(), e));
+        }
+    }
+    child.wait_with_output()
+}
+
+/// One ffmpeg run that pipes a 320 px wide JPEG of the frame at `seek_secs` to stdout and returns
+/// it as a data URI. Uses -map 0:v:0 to skip DJI embedded MJPEG thumbnail in stream 1.
+/// `keyframe_only` decodes only key frames (cheap, but fails on a clip with no key frame at or
+/// after the seek). Success is judged by non-empty stdout, not the exit code.
+fn run_thumbnail_ffmpeg(src: &str, seek_secs: f64, keyframe_only: bool, low_priority: bool) -> Option<String> {
+    let seek = format!("{:.3}", seek_secs.max(0.0));
+    let mut cmd = std::process::Command::new(ffmpeg_exe());
+    // Decoder options go BEFORE -i. -threads 2: ffmpeg's default frame threading held ~1.1 GB
+    // for one 4K frame; 2 threads held 171 MB and was no slower. Key-frame-only decoding needs
+    // just one thread.
+    cmd.args(["-threads", if keyframe_only { "1" } else { "2" }]);
+    if keyframe_only {
+        cmd.args(["-skip_frame", "nokey"]);
+    }
+    cmd.args([
+        "-ss", &seek,
+        "-i", src,
+        "-map", "0:v:0",
+        "-frames:v", "1",
+        "-q:v", "5",
+        "-vf", "scale=320:-1",
+        "-f", "image2pipe",
+        "-vcodec", "mjpeg",
+        "-",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    if low_priority {
+        set_below_normal_priority(&mut cmd);
+    }
+    // Low priority = the background media pass: held while the Trim screen plays (#327).
+    let output = run_bg_helper(cmd, low_priority).ok()?;
     if output.stdout.is_empty() {
         return None;
     }
@@ -264,37 +311,23 @@ fn extract_thumbnail_piped(src: &str, seek_secs: f64) -> Option<String> {
     Some(format!("data:image/jpeg;base64,{}", b64))
 }
 
-/// Extract a JPEG thumbnail and write to a temp file, return data URI.
-/// Used by proxy gen where -map 0:v:0 write-to-file is simpler than pipe.
-fn extract_thumbnail_to_file(src: &str, clip_id: &str) -> Option<String> {
-    let temp_dir = std::env::temp_dir().join("rushcut");
-    let _ = std::fs::create_dir_all(&temp_dir);
-    let tmp = temp_dir.join(format!("{}-thumb.jpg", clip_id));
+/// Extract a JPEG thumbnail at exactly `seek_secs` (exact frame), as a data URI.
+fn extract_thumbnail_piped(src: &str, seek_secs: f64) -> Option<String> {
+    run_thumbnail_ffmpeg(src, seek_secs, false, false)
+}
 
-    let status = std::process::Command::new(ffmpeg_exe())
-        .args([
-            "-ss", "1",
-            "-i", src,
-            "-map", "0:v:0",
-            "-frames:v", "1",
-            "-q:v", "5",
-            "-y",
-            tmp.to_str().unwrap_or(""),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()?;
-
-    if !status.success() {
-        return None;
-    }
-    let bytes = std::fs::read(&tmp).ok()?;
-    let _ = std::fs::remove_file(&tmp);
-    if bytes.is_empty() { return None; }
-
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-    Some(format!("data:image/jpeg;base64,{}", b64))
+/// Thumbnail for a source clip. Seek = min(1.0 s, half the duration) (1.0 when the duration is
+/// unknown). Chain: key frame at the seek (cheap), then the exact frame at the seek, then the
+/// exact first frame.
+fn extract_source_thumbnail(src: &str, duration_ms: i64, low_priority: bool) -> Option<String> {
+    let seek = if duration_ms > 0 {
+        (duration_ms as f64 / 1000.0 / 2.0).min(1.0)
+    } else {
+        1.0
+    };
+    run_thumbnail_ffmpeg(src, seek, true, low_priority)
+        .or_else(|| run_thumbnail_ffmpeg(src, seek, false, low_priority))
+        .or_else(|| run_thumbnail_ffmpeg(src, 0.0, false, low_priority))
 }
 
 /// Re-extract a clip's thumbnail at `at_ms` (the trim in-point) and broadcast it (issue #11).
@@ -349,12 +382,14 @@ fn file_size_cmd(path: String) -> Result<u64, String> {
 /// Get peak volume in dBFS by running volumedetect on the audio.
 /// Returns None if the clip has no audio or ffmpeg fails.
 fn get_peak_volume_db(src: &str) -> Option<f64> {
-    let output = std::process::Command::new(ffmpeg_exe())
-        .args(["-i", src, "-filter:a", "volumedetect", "-vn", "-f", "null", "-"])
+    // Only caller path is the background media pass: below-normal priority.
+    let mut cmd = std::process::Command::new(ffmpeg_exe());
+    cmd.args(["-i", src, "-filter:a", "volumedetect", "-vn", "-f", "null", "-"])
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .ok()?;
+        .stderr(std::process::Stdio::piped());
+    set_below_normal_priority(&mut cmd);
+    let output = run_bg_helper(cmd, true).ok()?; // #327: held while the Trim screen plays
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     for line in stderr.lines() {
@@ -385,18 +420,19 @@ fn extract_waveform_data(src: &str, clip_id: &str) -> Option<String> {
         boost_db
     );
 
-    let status = std::process::Command::new(ffmpeg_exe())
-        .args([
-            "-i", src,
-            "-filter_complex", &filter,
-            "-frames:v", "1",
-            "-y",
-            tmp.to_str().unwrap_or(""),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .ok()?;
+    // Only caller is the background media pass: below-normal priority.
+    let mut cmd = std::process::Command::new(ffmpeg_exe());
+    cmd.args([
+        "-i", src,
+        "-filter_complex", &filter,
+        "-frames:v", "1",
+        "-y",
+        tmp.to_str().unwrap_or(""),
+    ])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    set_below_normal_priority(&mut cmd);
+    let status = run_bg_helper(cmd, true).ok()?.status; // #327: held while the Trim screen plays
 
     if !status.success() {
         return None;
@@ -731,6 +767,42 @@ fn proxy_upgrades() -> &'static Mutex<(HashSet<String>, HashSet<String>)> {
     PROXY_UPGRADES.get_or_init(|| Mutex::new((HashSet::new(), HashSet::new())))
 }
 
+/// Thumbnails older than this many characters are old full-size pictures; today's are 10-30 KB
+/// (the smallest legacy one seen is 171 KB).
+const LEGACY_THUMB_MAX_LEN: usize = 100_000;
+
+/// Whether the media pass should (re)take a clip's thumbnail: none or empty; an old full-size
+/// picture; or a cut (include == 1) whose picture is still identical to a source row's (include == 0,
+/// same file). A new cut starts as a copy of its source's picture; if its own capture failed, this
+/// heals it.
+fn thumbnail_needed(clip: &Clip, clips: &[Clip]) -> bool {
+    let thumb = match clip.thumbnail_data.as_deref() {
+        None => return true,
+        Some(t) if t.is_empty() => return true,
+        Some(t) => t,
+    };
+    if thumb.len() > LEGACY_THUMB_MAX_LEN {
+        return true;
+    }
+    clip.include == 1
+        && clips.iter().any(|o| {
+            o.include == 0 && o.local_path == clip.local_path && o.thumbnail_data.as_deref() == Some(thumb)
+        })
+}
+
+static MEDIA_CLAIMS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+/// Once-per-app-run claim for one piece of media work (`kind` is "thumb" or "wave"). Two passes
+/// never do the same clip, and a clip that cannot give a picture is not retried on every visit.
+/// A later trim's new picture comes from regenerate_thumbnail_at_cmd, which does not use claims.
+fn claim_media_work(kind: &str, clip_id: &str) -> bool {
+    MEDIA_CLAIMS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap()
+        .insert(format!("{}:{}", kind, clip_id))
+}
+
 /// Held for the whole of one upgrade encode: upgrades run strictly one at a time app-wide.
 static UPGRADE_SERIAL: Mutex<()> = Mutex::new(());
 
@@ -796,6 +868,368 @@ fn sweep_orphan_upgrade_temps(proxy_dir: &std::path::Path, grace: std::time::Dur
         }
     }
     (n, bytes)
+}
+
+// ---------------------------------------------------------------------------
+// [#327] Hold background media work while the Trim screen is playing
+// ---------------------------------------------------------------------------
+//
+// Measured: one background ffmpeg encode during playback = 5-6 backward jumps and ~10 s frozen
+// in 45 s; the same process suspended = none. The Trimmer sends `hold_background_work_cmd` while
+// anything plays; the hold lapses by itself 3 s after the last message. ONE hold state, ONE
+// command, ONE runner (`run_proxy_ffmpeg`) for both encode paths.
+
+const HOLD_LAPSE: std::time::Duration = std::time::Duration::from_secs(3);
+const RENDER_FLAG_CACHE_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Monotonic instant until which background work is held; None = no hold.
+static HOLD_UNTIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// Last answer of "is a render active", with the time it was read (cached about 1 s).
+static RENDER_FLAG: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+
+/// Pure decision: held while the hold has not expired AND no render is active.
+fn hold_decision(held_until: Option<std::time::Instant>, now: std::time::Instant, render_active: bool) -> bool {
+    !render_active && held_until.map(|u| now < u).unwrap_or(false)
+}
+
+fn set_hold(active: bool, now: std::time::Instant) {
+    if let Ok(mut g) = HOLD_UNTIL.lock() {
+        *g = if active { Some(now + HOLD_LAPSE) } else { None };
+    }
+}
+
+/// Decision with an injectable clock and render probe. The probe (a DB read) runs only while
+/// the hold is not expired, and its answer is reused for about a second.
+fn background_held_with(now: std::time::Instant, render_probe: &dyn Fn() -> bool) -> bool {
+    let until = HOLD_UNTIL.lock().ok().and_then(|g| *g);
+    match until {
+        Some(u) if now < u => {}
+        _ => return false,
+    }
+    let render_active = {
+        let mut g = match RENDER_FLAG.lock() { Ok(g) => g, Err(e) => e.into_inner() };
+        match *g {
+            Some((at, v)) if now.checked_duration_since(at).map(|d| d < RENDER_FLAG_CACHE_FOR).unwrap_or(true) => v,
+            _ => {
+                let v = render_probe();
+                *g = Some((now, v));
+                v
+            }
+        }
+    };
+    hold_decision(until, now, render_active)
+}
+
+/// True while background media work must pause (the Trim screen is playing and no render runs).
+/// A DB error counts as "render active", so not held.
+fn background_held() -> bool {
+    background_held_with(std::time::Instant::now(), &|| has_active_job().unwrap_or(true))
+}
+
+/// [#327] The Trimmer calls this while something plays: active -> hold for 3 s, inactive -> release.
+#[tauri::command]
+fn hold_background_work_cmd(active: bool) {
+    set_hold(active, std::time::Instant::now());
+}
+
+/// Media-pass helper: sleep in `step` slices while background work is held.
+fn wait_while_background_held(step: std::time::Duration) {
+    while background_held() {
+        std::thread::sleep(step);
+    }
+}
+
+// ---- process suspend / resume + kill-on-close job object (Windows) ----
+
+#[cfg(target_os = "windows")]
+mod proc_hold {
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    extern "system" {
+        fn NtSuspendProcess(process: *mut core::ffi::c_void) -> i32;
+        fn NtResumeProcess(process: *mut core::ffi::c_void) -> i32;
+    }
+
+    /// Suspend every thread of the child (uses the Child's own handle, never OpenProcess by pid).
+    pub fn suspend(child: &std::process::Child) -> Result<(), i32> {
+        let st = unsafe { NtSuspendProcess(child.as_raw_handle() as *mut _) };
+        if st >= 0 { Ok(()) } else { Err(st) }
+    }
+    pub fn resume(child: &std::process::Child) -> Result<(), i32> {
+        let st = unsafe { NtResumeProcess(child.as_raw_handle() as *mut _) };
+        if st >= 0 { Ok(()) } else { Err(st) }
+    }
+
+    /// A Windows job object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: when its handle closes
+    /// (including when the app crashes) Windows ends every process assigned to it.
+    pub struct KillJob { h: AtomicIsize }
+
+    impl KillJob {
+        pub fn new() -> Result<KillJob, String> {
+            use windows::Win32::System::JobObjects::*;
+            unsafe {
+                // No security attributes: the handle is not inheritable by the ffmpeg children.
+                let h = CreateJobObjectW(None, windows::core::PCWSTR::null()).map_err(|e| format!("CreateJobObjectW: {}", e))?;
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if let Err(e) = SetInformationJobObject(
+                    h,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) {
+                    let _ = windows::Win32::Foundation::CloseHandle(h);
+                    return Err(format!("SetInformationJobObject: {}", e));
+                }
+                Ok(KillJob { h: AtomicIsize::new(h.0 as isize) })
+            }
+        }
+
+        pub fn assign(&self, child: &std::process::Child) -> Result<(), String> {
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+            let raw = self.h.load(Ordering::SeqCst);
+            if raw == 0 { return Err("job closed".to_string()); }
+            unsafe {
+                AssignProcessToJobObject(HANDLE(raw as *mut _), HANDLE(child.as_raw_handle() as *mut _))
+                    .map_err(|e| format!("AssignProcessToJobObject: {}", e))
+            }
+        }
+
+        /// Close the job handle now (kills every assigned process). Idempotent.
+        pub fn close(&self) {
+            let raw = self.h.swap(0, Ordering::SeqCst);
+            if raw != 0 {
+                unsafe { let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(raw as *mut _)); }
+            }
+        }
+    }
+
+    impl Drop for KillJob {
+        fn drop(&mut self) { self.close(); }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod proc_hold {
+    pub fn suspend(_c: &std::process::Child) -> Result<(), i32> { Err(-1) }
+    pub fn resume(_c: &std::process::Child) -> Result<(), i32> { Err(-1) }
+    pub struct KillJob;
+    impl KillJob {
+        pub fn new() -> Result<KillJob, String> { Err("job objects are Windows-only".to_string()) }
+        pub fn assign(&self, _c: &std::process::Child) -> Result<(), String> { Err("unsupported".to_string()) }
+        pub fn close(&self) {}
+    }
+}
+
+use proc_hold::KillJob;
+
+/// The one process-wide job, created lazily, never closed while the app lives (a crash closes
+/// it and Windows then ends the children). None when it could not be created (logged once).
+fn bg_job() -> Option<&'static KillJob> {
+    static JOB: OnceLock<Option<KillJob>> = OnceLock::new();
+    JOB.get_or_init(|| match KillJob::new() {
+        Ok(j) => Some(j),
+        Err(e) => {
+            proxy_bg_log(&format!("[PROXY_BG] job-object-unavailable err={} (encodes run, never suspended)", e));
+            None
+        }
+    })
+    .as_ref()
+}
+
+/// Successful suspend / resume calls made by the runner (balance check in tests; cheap).
+static SUSPEND_OK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RESUME_OK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+const RUNNER_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+const KEEPALIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the runner needs from its surroundings (injectable for tests).
+struct RunnerEnv<'a> {
+    held: &'a (dyn Fn() -> bool + Sync),
+    job: Option<&'a KillJob>,
+    keepalive_every: std::time::Duration,
+}
+
+struct ProxyRunOutcome {
+    spawn_error: Option<String>,
+    status: Option<std::process::ExitStatus>,
+    cancelled: bool,
+    stderr: String,
+    /// Time spent waiting to start plus time spent suspended.
+    held: std::time::Duration,
+}
+
+fn held_suffix(held: std::time::Duration) -> String {
+    if held.as_secs_f64() > 0.0 { format!(" held={:.1}s", held.as_secs_f64()) } else { String::new() }
+}
+
+/// Keep the staging file looking alive to the idle-file sweep (errors ignored).
+fn touch_staging(dst: &str) {
+    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(dst) {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+}
+
+/// Shared runner for both proxy encode paths: wait while held, spawn, drain stderr, register,
+/// poll (exit / cancel about every 2 s / hold), suspend and resume, unregister. This poll loop is
+/// the ONLY owner of suspend/resume. A child is suspended only if it was assigned to the
+/// kill-on-close job; `keepalive` runs about every 60 s while held and when a hold ends.
+fn run_proxy_ffmpeg(cmd: std::process::Command, dst: &str, cancel: &dyn Fn() -> bool, keepalive: &dyn Fn()) -> ProxyRunOutcome {
+    let env = RunnerEnv { held: &background_held, job: bg_job(), keepalive_every: KEEPALIVE_EVERY };
+    run_proxy_ffmpeg_with(cmd, dst, cancel, keepalive, &env)
+}
+
+fn run_proxy_ffmpeg_with(
+    mut cmd: std::process::Command,
+    dst: &str,
+    cancel: &dyn Fn() -> bool,
+    keepalive: &dyn Fn(),
+    env: &RunnerEnv,
+) -> ProxyRunOutcome {
+    let mut held_total = std::time::Duration::ZERO;
+    let mut polls: u32 = 0;
+    let mut last_keepalive = std::time::Instant::now();
+
+    // Wait (100 ms steps) while held, still polling `cancel` on the usual cadence.
+    if (env.held)() {
+        let wait_start = std::time::Instant::now();
+        while (env.held)() {
+            polls += 1;
+            if polls % 20 == 0 && cancel() {
+                return ProxyRunOutcome {
+                    spawn_error: None, status: None, cancelled: true,
+                    stderr: String::new(), held: wait_start.elapsed(),
+                };
+            }
+            if last_keepalive.elapsed() >= env.keepalive_every {
+                keepalive();
+                last_keepalive = std::time::Instant::now();
+            }
+            std::thread::sleep(RUNNER_POLL);
+        }
+        held_total += wait_start.elapsed();
+        keepalive(); // the claim may have aged during a long wait
+        last_keepalive = std::time::Instant::now();
+        // Cancelled while the wait ended (a render started): spawn nothing.
+        if cancel() {
+            return ProxyRunOutcome {
+                spawn_error: None, status: None, cancelled: true,
+                stderr: String::new(), held: held_total,
+            };
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return ProxyRunOutcome {
+                spawn_error: Some(e.to_string()), status: None, cancelled: false,
+                stderr: String::new(), held: held_total,
+            };
+        }
+    };
+    // Drain stderr on its own thread so a chatty ffmpeg can never block on a full pipe
+    // while this thread polls for exit / cancellation.
+    let stderr_pipe = child.stderr.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf: Vec<u8> = Vec::new();
+        if let Some(mut p) = stderr_pipe {
+            let _ = std::io::Read::read_to_end(&mut p, &mut buf);
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    });
+    let child_pid = child.id();
+    bg_ffmpeg_register(child_pid, dst); // [#234] so app exit can end it
+
+    // Suspendable only when it is inside the kill-on-close job.
+    let can_suspend = match env.job {
+        Some(j) => match j.assign(&child) {
+            Ok(()) => true,
+            Err(e) => {
+                proxy_bg_log(&format!("[PROXY_BG] job-assign-failed pid={} err={} (runs, never suspended)", child_pid, e));
+                false
+            }
+        },
+        None => false,
+    };
+
+    let mut suspended = false;
+    let mut suspend_failed = false;
+    let mut resume_fail_logged = false;
+    let mut hold_started = std::time::Instant::now();
+    let mut cancelled = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                polls += 1;
+                if polls % 20 == 0 && cancel() {
+                    let _ = child.kill(); // kill works on a suspended process
+                    let _ = child.wait();
+                    cancelled = true;
+                    break None;
+                }
+                let want_hold = (env.held)();
+                if want_hold && !suspended && can_suspend && !suspend_failed {
+                    match proc_hold::suspend(&child) {
+                        Ok(()) => {
+                            SUSPEND_OK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            suspended = true;
+                            hold_started = std::time::Instant::now();
+                            proxy_bg_log(&format!("[PROXY_BG] hold pid={}", child_pid));
+                            keepalive(); // the claim is fresh at the start of the hold
+                            last_keepalive = std::time::Instant::now();
+                        }
+                        Err(st) => {
+                            suspend_failed = true; // once per child
+                            proxy_bg_log(&format!("[PROXY_BG] suspend-failed pid={} status={:#x} (runs, not retried)", child_pid, st));
+                        }
+                    }
+                } else if !want_hold && suspended {
+                    match proc_hold::resume(&child) {
+                        Ok(()) => {
+                            RESUME_OK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            suspended = false;
+                            let this_hold = hold_started.elapsed();
+                            held_total += this_hold;
+                            proxy_bg_log(&format!("[PROXY_BG] resume pid={} held={:.1}s", child_pid, this_hold.as_secs_f64()));
+                            keepalive();
+                            last_keepalive = std::time::Instant::now();
+                        }
+                        Err(st) => {
+                            // retried on every poll; logged once per child
+                            if !resume_fail_logged {
+                                resume_fail_logged = true;
+                                proxy_bg_log(&format!("[PROXY_BG] resume-failed pid={} status={:#x} (retrying each poll)", child_pid, st));
+                            }
+                        }
+                    }
+                }
+                if suspended && last_keepalive.elapsed() >= env.keepalive_every {
+                    keepalive();
+                    touch_staging(dst);
+                    last_keepalive = std::time::Instant::now();
+                }
+                std::thread::sleep(RUNNER_POLL);
+            }
+            Err(_) => {
+                // Cannot read the child's state: stop it and reap it rather than leak it.
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    if suspended {
+        held_total += hold_started.elapsed(); // ended while suspended (cancel, kill, job close)
+    }
+    bg_ffmpeg_unregister(child_pid);
+    let stderr = reader.join().unwrap_or_default();
+    ProxyRunOutcome { spawn_error: None, status, cancelled, stderr, held: held_total }
 }
 
 struct UpgradeGuard {
@@ -1049,14 +1483,15 @@ fn round_fps_to_standard(s: &str) -> u32 {
 /// [TRAP / Batch S4]: AMF and libx264 need DIFFERENT args. `-preset` / `-crf` are libx264-only;
 /// passing them to AMF causes "Could not open encoder before EOF" (silent failure, elapsed=0.1s).
 /// Fixed here to mirror the same branching as `generate_proxy_file_normal_priority`.
-fn generate_proxy_file_low_priority(src: &str, dst: &str) -> bool {
-    generate_proxy_file_low_priority_cancellable(src, dst, &|| false)
+fn generate_proxy_file_low_priority(src: &str, dst: &str, keepalive: &dyn Fn()) -> (bool, std::time::Duration) {
+    generate_proxy_file_low_priority_cancellable(src, dst, &|| false, keepalive)
 }
 
 /// Same encode as `generate_proxy_file_low_priority`, but `cancel` is polled while ffmpeg
 /// runs (about every 2 s). When it returns true the ffmpeg child is killed and the call
 /// returns false ([#198]: an upgrade must never keep the GPU encoder busy once a render starts).
-fn generate_proxy_file_low_priority_cancellable(src: &str, dst: &str, cancel: &dyn Fn() -> bool) -> bool {
+/// Returns (success, time held: waiting to start + suspended) -- [#327].
+fn generate_proxy_file_low_priority_cancellable(src: &str, dst: &str, cancel: &dyn Fn() -> bool, keepalive: &dyn Fn()) -> (bool, std::time::Duration) {
     let encoder = detect_best_encoder();
     let is_amf = encoder == "h264_amf";
     // [Q2 Step 8b] Use native source fps so proxy matches render target_fps and passes reuse gate.
@@ -1127,64 +1562,26 @@ fn generate_proxy_file_low_priority_cancellable(src: &str, dst: &str, cancel: &d
         cmd.creation_flags(BELOW_NORMAL_PRIORITY_CLASS);
     }
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            proxy_bg_log(&format!("[PROXY_BG] encode-spawn-error src={} err={}", src, e));
-            return false;
-        }
-    };
-    // Drain stderr on its own thread so a chatty ffmpeg can never block on a full pipe
-    // while this thread polls for exit / cancellation.
-    let stderr_pipe = child.stderr.take();
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut p) = stderr_pipe {
-            let _ = std::io::Read::read_to_string(&mut p, &mut s);
-        }
-        s
-    });
-    let child_pid = child.id();
-    bg_ffmpeg_register(child_pid, dst); // [#234] so app exit can end it
-    let mut cancelled = false;
-    let mut polls: u32 = 0;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                polls += 1;
-                if polls % 20 == 0 && cancel() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    cancelled = true;
-                    break None;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(_) => {
-                // Cannot read the child's state: stop it and reap it rather than leak it.
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    bg_ffmpeg_unregister(child_pid);
-    let stderr = reader.join().unwrap_or_default();
-    if cancelled {
-        proxy_bg_log(&format!("[PROXY_BG] encode-cancelled (low priority) src={}", src));
-        return false;
+    let out = run_proxy_ffmpeg(cmd, dst, cancel, keepalive);
+    let held = out.held;
+    if let Some(e) = &out.spawn_error {
+        proxy_bg_log(&format!("[PROXY_BG] encode-spawn-error src={} err={}", src, e));
+        return (false, held);
     }
-    match status {
-        Some(st) if st.success() => true,
+    if out.cancelled {
+        proxy_bg_log(&format!("[PROXY_BG] encode-cancelled (low priority) src={}", src));
+        return (false, held);
+    }
+    match out.status {
+        Some(st) if st.success() => (true, held),
         Some(_) => {
-            let tail: String = stderr.chars().rev().take(400).collect::<String>().chars().rev().collect();
+            let tail: String = out.stderr.chars().rev().take(400).collect::<String>().chars().rev().collect();
             proxy_bg_log(&format!("[PROXY_BG] encode-error (low priority) src={} stderr_tail={}", src, tail));
-            false
+            (false, held)
         }
         None => {
             proxy_bg_log(&format!("[PROXY_BG] encode-error (low priority) src={} status-unavailable", src));
-            false
+            (false, held)
         }
     }
 }
@@ -1194,7 +1591,8 @@ fn generate_proxy_file_low_priority_cancellable(src: &str, dst: &str, cancel: &d
 /// and `-threads 0` (auto) so the user's wait state clears faster. Spec must stay
 /// in lockstep with the low-priority variant -- both produce the proxy that
 /// render.py's reuse gate accepts.
-fn generate_proxy_file_normal_priority(src: &str, dst: &str, threads: u32) -> bool {
+/// Returns (success, time held: waiting to start + suspended) -- [#327].
+fn generate_proxy_file_normal_priority(src: &str, dst: &str, threads: u32, keepalive: &dyn Fn()) -> (bool, std::time::Duration) {
     let encoder = detect_best_encoder();
     let fps = probe_clip_fps(src).unwrap_or_else(|| {
         proxy_bg_log(&format!("[Q2] WARNING: fps probe failed for {}, defaulting to 25", src));
@@ -1261,27 +1659,28 @@ fn generate_proxy_file_normal_priority(src: &str, dst: &str, threads: u32) -> bo
 
     // Capture stderr so failures are diagnosable in proxy-bg.log instead of silently
     // returning `false`. Truncate to last ~400 bytes to keep the log readable.
-    let output = std::process::Command::new(ffmpeg_exe())
-        .args(&args)
+    let mut cmd = std::process::Command::new(ffmpeg_exe());
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null()) // as .output() did
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output();
-    match output {
-        Ok(out) if out.status.success() => true,
-        Ok(out) => {
-            let err_full = String::from_utf8_lossy(&out.stderr);
-            let tail_idx = err_full.len().saturating_sub(400);
+        .stderr(std::process::Stdio::piped());
+    let out = run_proxy_ffmpeg(cmd, dst, &|| false, keepalive);
+    let held = out.held;
+    if let Some(e) = &out.spawn_error {
+        proxy_bg_log(&format!("[PROXY_BG] ffmpeg-spawn-err encoder={} err={}", encoder, e));
+        return (false, held);
+    }
+    match out.status {
+        Some(st) if st.success() => (true, held),
+        other => {
+            let tail: String = out.stderr.chars().rev().take(400).collect::<String>().chars().rev().collect();
             proxy_bg_log(&format!(
                 "[PROXY_BG] ffmpeg-fail encoder={} exit={:?} stderr-tail={:?}",
                 encoder,
-                out.status.code(),
-                &err_full[tail_idx..]
+                other.and_then(|st| st.code()),
+                tail
             ));
-            false
-        }
-        Err(e) => {
-            proxy_bg_log(&format!("[PROXY_BG] ffmpeg-spawn-err encoder={} err={}", encoder, e));
-            false
+            (false, held)
         }
     }
 }
@@ -1340,11 +1739,13 @@ fn generate_proxy_file(src: &str, dst: &str) -> bool {
     ]);
 
     // Capture stderr so failures land in proxy-bg.log instead of being swallowed (#92 root cause).
-    match std::process::Command::new(ffmpeg_exe())
-        .args(&args)
+    // [#327] Not held (the user is waiting for it), but inside the job like every other ffmpeg here.
+    let mut lazy_cmd = std::process::Command::new(ffmpeg_exe());
+    lazy_cmd.args(&args)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output()
+        .stderr(std::process::Stdio::piped());
+    match run_bg_helper(lazy_cmd, false)
     {
         Ok(out) if out.status.success() => {
             eprintln!("[C-proxy] encode OK: {}", dst);
@@ -2429,12 +2830,13 @@ async fn get_upgrade_space_notice_cmd(project_id: String) -> Result<Vec<String>,
         .map_err(|e| format!("notice task failed: {}", e))?
 }
 
-/// Kick off the upfront media batch (thumbnail + waveform) for all clips in a project.
+/// Kick off the media pass for a project: a thumbnail for each clip that needs one and a
+/// waveform for each clip with audio that has none (see `run_media_batch`; both below normal
+/// priority), then the proxy batch.
 ///
-/// Batch N: when `low_priority=true`, additionally pre-encode proxies for clips
-/// where `include=1` AND `proxy_status != 'done'`. Triggered on Trimmer unmount —
-/// runs serially under BELOW_NORMAL_PRIORITY_CLASS so the user's Arrange/Sound
-/// editing window stays responsive.
+/// Batch N: the proxy batch pre-encodes proxies for clips where `include=1` AND
+/// `proxy_status != 'done'`. `low_priority=true` (Upload, Trimmer open and leave) runs it
+/// serially under BELOW_NORMAL_PRIORITY_CLASS so the user's editing stays responsive.
 ///
 /// Batch S4: `all_clips=true` (Upload-time trigger) encodes ALL scanned clips
 /// regardless of include flag — gives the full session time as warm-up buffer.
@@ -2588,6 +2990,8 @@ fn upgrade_existing_proxy(
     // the same free bytes. One upgrade encode at a time across the whole app; the render and
     // disk checks below run only after this lock is held, so they are never stale.
     let _serial = UPGRADE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // [#327] Its probes below wait too while the Trim screen plays.
+    wait_while_background_held(std::time::Duration::from_millis(200));
     // Re-read after the lock: an earlier upgrade pass (or another batch's queue) may already have
     // replaced this proxy while this job was waiting; never re-encode a proxy that is current.
     if proxy_action(proxy_height_native(proxy_path), proxy_tag_native(proxy_path).as_deref()) == ProxyAction::Current {
@@ -2624,7 +3028,7 @@ fn upgrade_existing_proxy(
     let t0 = std::time::Instant::now();
     let render_started = std::cell::Cell::new(false);
     let disk_low = std::cell::Cell::new(false);
-    let ok = generate_proxy_file_low_priority_cancellable(local_path, &tmp_path, &|| {
+    let (ok, held) = generate_proxy_file_low_priority_cancellable(local_path, &tmp_path, &|| {
         if has_active_job().unwrap_or(true) {
             render_started.set(true);
             return true;
@@ -2636,12 +3040,12 @@ fn upgrade_existing_proxy(
             }
         }
         false
-    });
+    }, &|| {}); // upgrades hold no claim row: nothing to keep alive
     let elapsed = t0.elapsed().as_secs_f64();
     if render_started.get() || disk_low.get() {
         proxy_bg_log(&format!(
-            "[PROXY_BG] upgrade-cancelled clip_id={} elapsed={:.1}s reason={} (old proxy kept, temp file removed)",
-            clip_id, elapsed, if render_started.get() { "render-started" } else { "disk-floor" }
+            "[PROXY_BG] upgrade-cancelled clip_id={} elapsed={:.1}s{} reason={} (old proxy kept, temp file removed)",
+            clip_id, elapsed, held_suffix(held), if render_started.get() { "render-started" } else { "disk-floor" }
         ));
         let _ = std::fs::remove_file(&tmp_path);
         // #251: a disk-floor cancel is temporary, not a failure. Not marked failed, so the next
@@ -2657,7 +3061,7 @@ fn upgrade_existing_proxy(
         && proxy_height_native(&tmp_path) >= 2160
         && proxy_tag_native(&tmp_path).as_deref() == Some(PROXY_TAG);
     if !complete {
-        proxy_bg_log(&format!("[PROXY_BG] upgrade-failed clip_id={} elapsed={:.1}s (old proxy kept, not retried this session)", clip_id, elapsed));
+        proxy_bg_log(&format!("[PROXY_BG] upgrade-failed clip_id={} elapsed={:.1}s{} (old proxy kept, not retried this session)", clip_id, elapsed, held_suffix(held)));
         let _ = std::fs::remove_file(&tmp_path);
         mark_upgrade_failed(proxy_path);
         return;
@@ -2672,8 +3076,8 @@ fn upgrade_existing_proxy(
     // the old proxy is held open without share-delete (e.g. playing in the Trimmer).
     match std::fs::rename(&tmp_path, proxy_path) {
         Ok(()) => {
-            proxy_bg_log(&format!("[PROXY_BG] upgrade-done clip_id={} elapsed={:.1}s", clip_id, elapsed));
-            record_proxy_timing(elapsed, 2160);
+            proxy_bg_log(&format!("[PROXY_BG] upgrade-done clip_id={} elapsed={:.1}s{}", clip_id, elapsed, held_suffix(held)));
+            record_proxy_timing((elapsed - held.as_secs_f64()).max(0.0), 2160);
         }
         Err(e) => {
             proxy_bg_log(&format!("[PROXY_BG] upgrade-swap-failed clip_id={} err={} (old proxy kept, not retried this session)", clip_id, e));
@@ -2730,6 +3134,9 @@ fn encode_one_clip(
         fan_out(local_path);
         return;
     }
+
+    // [#327] No ffprobe for this clip (height, tag, encoder, fps) while the Trim screen plays.
+    wait_while_background_held(std::time::Duration::from_millis(200));
 
     // Batch T2: proxy filename is a stable hash of the SOURCE path, not the clip id.
     // All cuts from the same source share this one file.
@@ -2807,19 +3214,21 @@ fn encode_one_clip(
 
     proxy_bg_log(&format!("[PROXY_BG] started clip_id={} codec={} low_priority={}", canonical_clip_id, codec, low_priority));
     let t0 = std::time::Instant::now();
-    let ok = if low_priority {
-        generate_proxy_file_low_priority(local_path, &tmp_path)
+    // [#327] While the encode is held the claim is refreshed so it is never read as dead (900 s).
+    let keepalive = || { let _ = refresh_encoding_claim(canonical_clip_id); };
+    let (ok, held) = if low_priority {
+        generate_proxy_file_low_priority(local_path, &tmp_path, &keepalive)
     } else {
-        generate_proxy_file_normal_priority(local_path, &tmp_path, threads_per_clip)
+        generate_proxy_file_normal_priority(local_path, &tmp_path, threads_per_clip, &keepalive)
     };
     let elapsed = t0.elapsed().as_secs_f64();
 
     if ok && is_valid_proxy_file(&tmp_path) && std::fs::rename(&tmp_path, &proxy_path).is_ok() {
-        proxy_bg_log(&format!("[PROXY_BG] done clip_id={} elapsed={:.1}s", canonical_clip_id, elapsed));
-        record_proxy_timing(elapsed, 2160);
+        proxy_bg_log(&format!("[PROXY_BG] done clip_id={} elapsed={:.1}s{}", canonical_clip_id, elapsed, held_suffix(held)));
+        record_proxy_timing((elapsed - held.as_secs_f64()).max(0.0), 2160);
         fan_out(&proxy_path);
     } else {
-        proxy_bg_log(&format!("[PROXY_BG] failed clip_id={} elapsed={:.1}s", canonical_clip_id, elapsed));
+        proxy_bg_log(&format!("[PROXY_BG] failed clip_id={} elapsed={:.1}s{}", canonical_clip_id, elapsed, held_suffix(held)));
         let _ = std::fs::remove_file(&tmp_path); // don't leave a corrupt temp behind
         // Reset the canonical clip to 'queued' so the next batch can re-claim and retry.
         let _ = set_clip_proxy_status(canonical_clip_id, "queued");
@@ -3034,52 +3443,82 @@ async fn generate_proxy_for_clip(
     Ok(())
 }
 
-/// Upfront media batch: thumbnail + waveform for all clips.
-/// Proxy generation is now lazy — triggered per-clip via generate_proxy_for_clip when
-/// WebView2 cannot decode the source file (onError in Trimmer.tsx).
+/// Media pass: a thumbnail for each clip that needs one and a waveform for each clip with audio
+/// that has none, both at below-normal priority. Each piece of work is claimed once per app run
+/// (`claim_media_work`). Proxy generation is separate (`run_bg_proxy_batch`, or lazily per clip via
+/// generate_proxy_for_clip when WebView2 cannot decode the source file).
 async fn run_media_batch(app: AppHandle, project_id: String, clips: Vec<Clip>) {
-    for clip in clips.iter() {
-        let clip_id = &clip.id;
-        let src = &clip.local_path;
-
-        // Step 1: Thumbnail — always refresh from source (~1s).
-        // #42: a cut in the film shows its own first frame (regenerate_thumbnail_at_cmd sets it on
-        // add and on a trim); refresh it at the cut's start, never at the source's fixed 1 s, or
-        // every pass (e.g. leaving Trim) puts the source's picture back on the cut's tile.
-        // The cut's start is read now, not from the list this pass started with: a trim made
-        // while the pass runs must not be overwritten by the old start's frame. A removed cut is skipped.
-        // Checked again after the read for the same reason.
-        let thumb = if clip.include == 1 {
-            match get_clip_in_ms(clip_id) {
-                Ok(Some(in_ms)) => extract_thumbnail_piped(src, in_ms.unwrap_or(0) as f64 / 1000.0)
-                    .filter(|_| matches!(get_clip_in_ms(clip_id), Ok(Some(now)) if now == in_ms)),
-                Ok(None) => None,
-                Err(_) => extract_thumbnail_piped(src, clip.in_ms.unwrap_or(0) as f64 / 1000.0),
+    proxy_bg_log(&format!("[MEDIA] pass-start project_id={} clips={}", project_id, clips.len()));
+    let app_for_pass = app.clone();
+    let pid = project_id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let (mut thumbs_tried, mut thumbs_made, mut waves_tried, mut waves_made) = (0u32, 0u32, 0u32, 0u32);
+        for clip in clips.iter() {
+            let clip_id = &clip.id;
+            let src = &clip.local_path;
+            if !std::path::Path::new(src).exists() {
+                continue;
             }
-        } else {
-            extract_thumbnail_to_file(src, clip_id)
-        };
-        if let Some(data) = thumb {
-            let _ = update_clip_thumbnail(clip_id, &data);
-            let _ = app.emit("thumbnail-progress", json!({
-                "projectId": project_id,
-                "clipId": clip_id,
-                "thumbnailData": data,
-            }));
-        }
 
-        // Step 2: Waveform — skip if already stored (~3-5s)
-        if clip.waveform_data.is_none() {
-            if let Some(data) = extract_waveform_data(src, clip_id) {
-                let _ = update_clip_waveform(clip_id, &data);
-                let _ = app.emit("waveform-progress", json!({
-                    "projectId": project_id,
-                    "clipId": clip_id,
-                    "waveformData": data,
-                }));
+            // Step 1: Thumbnail, only when the clip has none, an old full-size one, or a cut
+            // still wearing its source's picture.
+            // [#327] hold while the Trim screen plays, BEFORE the claim and BEFORE the cut's start is read.
+            let thumb_due = thumbnail_needed(clip, &clips) && {
+                wait_while_background_held(std::time::Duration::from_millis(200));
+                claim_media_work("thumb", clip_id)
+            };
+            if thumb_due {
+                thumbs_tried += 1;
+                // #42: a cut in the film shows its own first frame (regenerate_thumbnail_at_cmd sets
+                // it on add and on a trim); take it at the cut's start, never at the source's fixed
+                // 1 s. The cut's start is read now, not from the list this pass started with: a trim
+                // made while the pass runs must not be overwritten by the old start's frame. A removed
+                // cut is skipped. Checked again after the read for the same reason.
+                let thumb = if clip.include == 1 {
+                    match get_clip_in_ms(clip_id) {
+                        Ok(Some(in_ms)) => run_thumbnail_ffmpeg(src, in_ms.unwrap_or(0) as f64 / 1000.0, false, true)
+                            .filter(|_| matches!(get_clip_in_ms(clip_id), Ok(Some(now)) if now == in_ms)),
+                        Ok(None) => None,
+                        Err(_) => run_thumbnail_ffmpeg(src, clip.in_ms.unwrap_or(0) as f64 / 1000.0, false, true),
+                    }
+                } else {
+                    extract_source_thumbnail(src, clip.duration_ms, true)
+                };
+                if let Some(data) = thumb {
+                    thumbs_made += 1;
+                    let _ = update_clip_thumbnail(clip_id, &data);
+                    let _ = app_for_pass.emit("thumbnail-progress", json!({
+                        "projectId": pid,
+                        "clipId": clip_id,
+                        "thumbnailData": data,
+                    }));
+                }
+            }
+
+            // Step 2: Waveform, only for a clip with audio and none stored (~3-5s).
+            let wave_due = clip.has_audio && clip.waveform_data.is_none() && {
+                wait_while_background_held(std::time::Duration::from_millis(200));
+                claim_media_work("wave", clip_id)
+            };
+            if wave_due {
+                waves_tried += 1;
+                if let Some(data) = extract_waveform_data(src, clip_id) {
+                    waves_made += 1;
+                    let _ = update_clip_waveform(clip_id, &data);
+                    let _ = app_for_pass.emit("waveform-progress", json!({
+                        "projectId": pid,
+                        "clipId": clip_id,
+                        "waveformData": data,
+                    }));
+                }
             }
         }
-    }
+        proxy_bg_log(&format!(
+            "[MEDIA] pass-done project_id={} thumbs={}/{} waves={}/{}",
+            pid, thumbs_made, thumbs_tried, waves_made, waves_tried
+        ));
+    })
+    .await;
 
     let _ = app.emit("proxy-done", json!({ "projectId": project_id }));
 }
@@ -3127,7 +3566,9 @@ async fn run_single_proxy(app: AppHandle, project_id: String, clip: Clip) {
     }
 
     // Batch T2: encode to temp then atomic rename (never expose a half-written file).
-    let tmp_path = format!(r"{}\{}.tmp.mp4", proxy_dir, proxy_name_for_path(src));
+    // [#327] Its own staging name: it must never write into the file of a suspended batch encode
+    // of the same source. The vacuum's junk rule knows the `.lazy` stem.
+    let tmp_path = format!(r"{}\{}.lazy.tmp.mp4", proxy_dir, proxy_name_for_path(src));
     let _ = std::fs::remove_file(&tmp_path);
     if generate_proxy_file(src, &tmp_path)
         && is_valid_proxy_file(&tmp_path)
@@ -3209,6 +3650,8 @@ fn vacuum_dir(
                 name.strip_suffix(".mp4.bak").or_else(|| name.strip_suffix(".tmp.mp4"))
             };
             if let Some(stem) = junk_stem {
+                // `<16hex>.lazy.tmp.mp4` is the on-demand encode's staging file (#327).
+                let stem = stem.strip_suffix(".lazy").unwrap_or(stem);
                 if is_hex16(stem) {
                     if let Ok(md) = entry.metadata() {
                         if md.is_file() {
@@ -3832,6 +4275,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             confirm_app_loaded,
+            hold_background_work_cmd,
             scan_folder,
             probe_files,
             create_project,
@@ -4681,6 +5125,26 @@ mod vacuum_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    // #327: the on-demand encode stages in <hash>.lazy.tmp.mp4; an abandoned one is junk like any
+    // other staging file, a fresh one is untouched, and a non-hash stem is never touched.
+    #[test]
+    fn lazy_staging_files_are_swept_as_junk_when_abandoned() {
+        let d = scratch("lazy");
+        let old = mk(&d, "00000000000000c1.lazy.tmp.mp4");
+        let other = mk(&d, "notahash.lazy.tmp.mp4");
+        let refs = || Some((HashSet::new(), HashSet::new()));
+        let (o, _, _) = vacuum_dir(&d, Duration::ZERO, Duration::ZERO, true, &|| true, refs).unwrap();
+        assert_eq!(o, 1);
+        assert!(!std::path::Path::new(&old).exists(), "abandoned lazy staging removed");
+        assert!(std::path::Path::new(&other).exists(), "non-hash stem untouched");
+        let fresh = mk(&d, "00000000000000c2.lazy.tmp.mp4");
+        let refs2 = || Some((HashSet::new(), HashSet::new()));
+        let (o2, _, _) = vacuum_dir(&d, Duration::ZERO, DAY, true, &|| true, refs2).unwrap();
+        assert_eq!(o2, 0);
+        assert!(std::path::Path::new(&fresh).exists(), "fresh lazy staging untouched");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     // Same size, different mtime (an upgrade that happens to produce the same byte count).
     #[test]
     fn a_same_size_file_with_a_new_mtime_is_not_removed() {
@@ -4956,5 +5420,457 @@ mod temp_sweep_tests {
         assert!(!temp_belongs_to_data_dir(Path::new(r"C:\rcqa\run2\temp\rushcut"), qa_data));
         // a data dir directly under a drive root would make the whole drive "own": refused
         assert!(!temp_belongs_to_data_dir(live_temp, Path::new(r"C:\data")));
+    }
+}
+
+#[cfg(test)]
+mod media_pass_tests {
+    use super::*;
+
+    fn clip(id: &str, path: &str, include: i64, thumb: Option<&str>) -> Clip {
+        Clip {
+            id: id.to_string(),
+            project_id: "p".to_string(),
+            filename: "f.mp4".to_string(),
+            local_path: path.to_string(),
+            duration_ms: 1000,
+            width: 0,
+            height: 0,
+            has_audio: false,
+            thumbnail_data: thumb.map(|t| t.to_string()),
+            sort_order: 0,
+            created_at: String::new(),
+            in_ms: None,
+            out_ms: None,
+            focal_x: None,
+            focal_y: None,
+            zoom_mode: None,
+            include,
+            proxy_path: None,
+            waveform_data: None,
+            codec_name: None,
+            clip_volume: 1.0,
+            proxy_status: None,
+        }
+    }
+
+    #[test]
+    fn thumbnail_needed_cases() {
+        assert!(thumbnail_needed(&clip("a", "x", 0, None), &[]));
+        assert!(thumbnail_needed(&clip("a", "x", 0, Some("")), &[]));
+        assert!(!thumbnail_needed(&clip("a", "x", 0, Some("small")), &[]));
+        let big = "A".repeat(LEGACY_THUMB_MAX_LEN + 1);
+        assert!(thumbnail_needed(&clip("a", "x", 0, Some(&big)), &[]));
+        // cut equal to its source: needed
+        let src = clip("s", "x", 0, Some("pic"));
+        let cut = clip("c", "x", 1, Some("pic"));
+        assert!(thumbnail_needed(&cut, &[src.clone(), cut.clone()]));
+        // cut with its own picture: not needed
+        let own = clip("c", "x", 1, Some("own"));
+        assert!(!thumbnail_needed(&own, &[src.clone(), own.clone()]));
+        // two identical cuts, no source row equal: not needed
+        let c1 = clip("c1", "x", 1, Some("same"));
+        let c2 = clip("c2", "x", 1, Some("same"));
+        assert!(!thumbnail_needed(&c1, &[src.clone(), c1.clone(), c2.clone()]));
+        // an equal source with a different file does not count
+        let other = clip("o", "y", 0, Some("pic"));
+        assert!(!thumbnail_needed(&cut, &[other, cut.clone()]));
+    }
+
+    #[test]
+    fn claims_are_once_and_kinds_independent() {
+        let id = format!("claim-test-{}", Uuid::new_v4());
+        assert!(claim_media_work("thumb", &id));
+        assert!(!claim_media_work("thumb", &id));
+        assert!(claim_media_work("wave", &id));
+        assert!(!claim_media_work("wave", &id));
+    }
+
+    fn make_clip_file(dir: &std::path::Path, name: &str, secs: &str, gop: &str) -> Option<String> {
+        let out = dir.join(name);
+        let st = std::process::Command::new(ffmpeg_exe())
+            .args([
+                "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", &format!("testsrc=duration={}:size=640x360:rate=25", secs),
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", gop, "-sc_threshold", "0",
+                out.to_str().unwrap(),
+            ])
+            .status()
+            .ok()?;
+        if st.success() { Some(out.to_string_lossy().to_string()) } else { None }
+    }
+
+    #[test]
+    fn source_thumbnail_from_short_and_single_keyframe_clips() {
+        let dir = std::env::temp_dir().join(format!("rc-media-pass-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let short = make_clip_file(&dir, "short.mp4", "0.5", "250");
+        let single = make_clip_file(&dir, "single.mp4", "3", "250");
+        let r_short = short.as_ref().and_then(|p| extract_source_thumbnail(p, 500, false));
+        let r_single = single.as_ref().and_then(|p| extract_source_thumbnail(p, 3000, true));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(short.is_some() && single.is_some(), "ffmpeg could not generate the test clips");
+        let a = r_short.expect("0.5 s clip must give a picture");
+        let b = r_single.expect("single-keyframe clip must give a picture (fallback)");
+        assert!(a.starts_with("data:image/jpeg;base64,") && a.len() < LEGACY_THUMB_MAX_LEN);
+        assert!(b.starts_with("data:image/jpeg;base64,") && b.len() < LEGACY_THUMB_MAX_LEN);
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    /// The hold state, the suspend counters and the real ffmpeg children are shared: one test at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+    fn serial() -> std::sync::MutexGuard<'static, ()> { SERIAL.lock().unwrap_or_else(|e| e.into_inner()) }
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("rc_hold_{}_{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    /// A realtime test encode: `secs` of media, written as mpegts with per-packet flush so file growth is visible.
+    fn test_cmd(out: &str, secs: u32) -> std::process::Command {
+        let mut c = std::process::Command::new(ffmpeg_exe());
+        c.args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25",
+            "-t", &secs.to_string(), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-f", "mpegts", "-flush_packets", "1", "-y", out])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        c
+    }
+    fn size(p: &str) -> u64 { std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) }
+    fn media_secs(p: &str) -> f64 {
+        let o = std::process::Command::new(ffprobe_exe())
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p]).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().parse().unwrap_or(0.0)
+    }
+    fn wait_until(limit: Duration, f: impl Fn() -> bool) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < limit { if f() { return true; } std::thread::sleep(MS(50)); }
+        f()
+    }
+    fn counts() -> (usize, usize) { (SUSPEND_OK.load(SeqCst), RESUME_OK.load(SeqCst)) }
+
+    #[test]
+    fn hold_decision_table() {
+        let t0 = Instant::now();
+        let until = Some(t0 + Duration::from_secs(3));
+        assert!(hold_decision(until, t0 + Duration::from_secs(1), false), "held");
+        assert!(!hold_decision(until, t0 + Duration::from_secs(3), false), "expired exactly at the limit");
+        assert!(!hold_decision(until, t0 + Duration::from_secs(5), false), "expired");
+        assert!(!hold_decision(None, t0, false), "released");
+        assert!(!hold_decision(until, t0 + Duration::from_secs(1), true), "render active: not held");
+    }
+
+    #[test]
+    fn hold_state_command_expiry_release_and_probe_caching() {
+        let _g = serial();
+        let probes = AtomicUsize::new(0);
+        let probe_false = || { probes.fetch_add(1, SeqCst); false };
+        *RENDER_FLAG.lock().unwrap() = None;
+        let base = Instant::now();
+        set_hold(false, base);
+        assert!(!background_held_with(base, &probe_false), "no hold set");
+        assert_eq!(probes.load(SeqCst), 0, "no DB read when not held");
+        set_hold(true, base);
+        assert!(background_held_with(base + Duration::from_secs(1), &probe_false));
+        assert_eq!(probes.load(SeqCst), 1);
+        assert!(background_held_with(base + MS(1500), &probe_false));
+        assert_eq!(probes.load(SeqCst), 1, "answer reused inside 1 s");
+        assert!(background_held_with(base + MS(2500), &probe_false));
+        assert_eq!(probes.load(SeqCst), 2, "re-read after 1 s");
+        assert!(!background_held_with(base + Duration::from_secs(4), &probe_false), "lapsed after 3 s");
+        assert_eq!(probes.load(SeqCst), 2, "no DB read once expired");
+        // render active blocks the hold
+        *RENDER_FLAG.lock().unwrap() = None;
+        assert!(!background_held_with(base + Duration::from_secs(1), &|| true));
+        // release
+        set_hold(true, base);
+        *RENDER_FLAG.lock().unwrap() = None;
+        assert!(background_held_with(base + MS(500), &|| false));
+        set_hold(false, base);
+        assert!(!background_held_with(base + MS(500), &|| false), "inactive clears the hold");
+        *RENDER_FLAG.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn suspend_resume_real_child_completes_ok_and_stalls_while_held() {
+        let _g = serial();
+        let d = scratch("one");
+        let out = d.join("a.ts").to_string_lossy().to_string();
+        let job = KillJob::new().expect("job object");
+        let flag = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let ka = AtomicUsize::new(0);
+        let held_fn = || flag.load(SeqCst);
+        let env = RunnerEnv { held: &held_fn, job: Some(&job), keepalive_every: MS(300) };
+        let (s0, r0) = counts();
+        let outcome = std::thread::scope(|sc| {
+            let h = sc.spawn(|| run_proxy_ffmpeg_with(test_cmd(&out, 6), &out, &|| cancel.load(SeqCst), &|| { ka.fetch_add(1, SeqCst); }, &env));
+            assert!(wait_until(Duration::from_secs(5), || size(&out) > 0), "encode started and is writing");
+            std::thread::sleep(MS(500));
+            flag.store(true, SeqCst);
+            assert!(wait_until(Duration::from_secs(3), || counts().0 == s0 + 1), "suspended");
+            std::thread::sleep(MS(300));
+            let a = size(&out);
+            // Make the staging file look idle, then see the keepalive touch it while ffmpeg holds it open.
+            let f = std::fs::OpenOptions::new().write(true).open(&out).expect("staging file can be opened while ffmpeg has it open");
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).expect("set_modified on an open staging file");
+            drop(f);
+            std::thread::sleep(MS(1200));
+            let b = size(&out);
+            let age = std::fs::metadata(&out).unwrap().modified().unwrap().elapsed().unwrap_or_default();
+            assert_eq!(a, b, "no output while suspended");
+            assert!(age < Duration::from_secs(5), "keepalive refreshed the staging mtime (age {:?})", age);
+            flag.store(false, SeqCst);
+            assert!(wait_until(Duration::from_secs(3), || counts().1 == r0 + 1), "resumed");
+            std::thread::sleep(MS(800));
+            assert!(size(&out) > b, "output grows again after resume");
+            h.join().unwrap()
+        });
+        assert!(outcome.status.map(|s| s.success()).unwrap_or(false), "exits ok: {:?} {}", outcome.status, outcome.stderr);
+        assert!(!outcome.cancelled && outcome.spawn_error.is_none());
+        assert_eq!(counts(), (s0 + 1, r0 + 1), "balanced suspend/resume");
+        assert!(outcome.held >= Duration::from_millis(1500), "held time counted: {:?}", outcome.held);
+        assert!(ka.load(SeqCst) >= 3, "keepalive ran during the hold and at its end: {}", ka.load(SeqCst));
+        let secs = media_secs(&out);
+        assert!((secs - 6.0).abs() < 0.7, "output is a valid 6 s file, got {}", secs);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cancel_while_suspended_ends_the_child() {
+        let _g = serial();
+        let d = scratch("cs");
+        let out = d.join("a.ts").to_string_lossy().to_string();
+        let job = KillJob::new().expect("job object");
+        let flag = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let held_fn = || flag.load(SeqCst);
+        let env = RunnerEnv { held: &held_fn, job: Some(&job), keepalive_every: MS(300) };
+        let (s0, r0) = counts();
+        let outcome = std::thread::scope(|sc| {
+            let h = sc.spawn(|| run_proxy_ffmpeg_with(test_cmd(&out, 30), &out, &|| cancel.load(SeqCst), &|| {}, &env));
+            assert!(wait_until(Duration::from_secs(5), || size(&out) > 0));
+            flag.store(true, SeqCst);
+            assert!(wait_until(Duration::from_secs(3), || counts().0 == s0 + 1), "suspended");
+            let t = Instant::now();
+            cancel.store(true, SeqCst);
+            let o = h.join().unwrap();
+            assert!(t.elapsed() < Duration::from_secs(4), "cancel acts on the ~2 s cadence, took {:?}", t.elapsed());
+            o
+        });
+        assert!(outcome.cancelled && outcome.status.is_none());
+        assert!(outcome.held > Duration::ZERO, "suspended time counted when cancelled");
+        assert_eq!(counts(), (s0 + 1, r0), "no resume was needed to kill it");
+        assert!(std::fs::remove_file(&out).is_ok(), "the child is gone: its output file is no longer held open");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cancel_while_waiting_to_start_spawns_nothing() {
+        let _g = serial();
+        let d = scratch("cw");
+        let out = d.join("a.ts").to_string_lossy().to_string();
+        let cancel = AtomicBool::new(false);
+        let held_fn = || true;
+        let env = RunnerEnv { held: &held_fn, job: None, keepalive_every: MS(300) };
+        let ka = AtomicUsize::new(0);
+        let t = Instant::now();
+        let outcome = std::thread::scope(|sc| {
+            let h = sc.spawn(|| run_proxy_ffmpeg_with(test_cmd(&out, 30), &out, &|| cancel.load(SeqCst), &|| { ka.fetch_add(1, SeqCst); }, &env));
+            std::thread::sleep(MS(500));
+            cancel.store(true, SeqCst);
+            h.join().unwrap()
+        });
+        assert!(t.elapsed() < Duration::from_secs(4), "took {:?}", t.elapsed());
+        assert!(outcome.cancelled && outcome.status.is_none() && outcome.spawn_error.is_none());
+        assert!(!std::path::Path::new(&out).exists(), "no ffmpeg was started");
+        assert!(outcome.held > Duration::ZERO);
+        assert!(ka.load(SeqCst) >= 1, "keepalive runs while waiting");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn job_close_ends_a_suspended_child() {
+        let _g = serial();
+        let d = scratch("jc");
+        let out = d.join("a.ts").to_string_lossy().to_string();
+        let job = KillJob::new().expect("job object");
+        let flag = AtomicBool::new(false);
+        let held_fn = || flag.load(SeqCst);
+        let env = RunnerEnv { held: &held_fn, job: Some(&job), keepalive_every: MS(300) };
+        let (s0, _) = counts();
+        let outcome = std::thread::scope(|sc| {
+            let h = sc.spawn(|| run_proxy_ffmpeg_with(test_cmd(&out, 30), &out, &|| false, &|| {}, &env));
+            assert!(wait_until(Duration::from_secs(5), || size(&out) > 0));
+            flag.store(true, SeqCst);
+            assert!(wait_until(Duration::from_secs(3), || counts().0 == s0 + 1), "suspended");
+            job.close(); // what a crashed app does
+            h.join().unwrap()
+        });
+        assert!(!outcome.cancelled);
+        // The job ends processes with exit code 0, so judge by what it left behind: a 30 s encode cut short.
+        assert!(outcome.status.is_some(), "the runner saw the child end by itself");
+        assert!(media_secs(&out) < 10.0, "the 30 s encode was cut short, got {} s", media_secs(&out));
+        assert!(outcome.held > Duration::ZERO);
+        assert!(std::fs::remove_file(&out).is_ok(), "child gone");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn two_children_held_and_released_five_times() {
+        let _g = serial();
+        let d = scratch("two");
+        let outs: Vec<String> = ["a.ts", "b.ts"].iter().map(|n| d.join(n).to_string_lossy().to_string()).collect();
+        let job = KillJob::new().expect("job object");
+        let flag = AtomicBool::new(false);
+        let held_fn = || flag.load(SeqCst);
+        let env = RunnerEnv { held: &held_fn, job: Some(&job), keepalive_every: MS(300) };
+        let (s0, r0) = counts();
+        let results = std::thread::scope(|sc| {
+            let hs: Vec<_> = outs.iter().map(|o| {
+                let (env, o) = (&env, o.as_str());
+                sc.spawn(move || run_proxy_ffmpeg_with(test_cmd(o, 12), o, &|| false, &|| {}, env))
+            }).collect();
+            assert!(wait_until(Duration::from_secs(5), || outs.iter().all(|o| size(o) > 0)), "both started");
+            for i in 1..=5usize {
+                flag.store(true, SeqCst);
+                assert!(wait_until(Duration::from_secs(3), || counts().0 == s0 + 2 * i), "cycle {}: both suspended, got {:?}", i, counts());
+                let sizes: Vec<u64> = outs.iter().map(|o| size(o)).collect();
+                std::thread::sleep(MS(400));
+                assert_eq!(sizes, outs.iter().map(|o| size(o)).collect::<Vec<_>>(), "cycle {}: neither writes while held", i);
+                flag.store(false, SeqCst);
+                assert!(wait_until(Duration::from_secs(3), || counts().1 == r0 + 2 * i), "cycle {}: both resumed, got {:?}", i, counts());
+                std::thread::sleep(MS(400));
+            }
+            hs.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(counts(), (s0 + 10, r0 + 10), "balanced: 5 suspends and 5 resumes per child");
+        for (o, r) in outs.iter().zip(results.iter()) {
+            assert!(r.status.map(|s| s.success()).unwrap_or(false), "{} exits ok: {:?} {}", o, r.status, r.stderr);
+            assert!(r.held >= Duration::from_millis(1500), "held time counted: {:?}", r.held);
+            let secs = media_secs(o);
+            assert!((secs - 12.0).abs() < 0.8, "{} is a valid 12 s file, got {}", o, secs);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn job_close_ends_two_suspended_children() {
+        let _g = serial();
+        let d = scratch("twojc");
+        let outs: Vec<String> = ["a.ts", "b.ts"].iter().map(|n| d.join(n).to_string_lossy().to_string()).collect();
+        let job = KillJob::new().expect("job object");
+        let flag = AtomicBool::new(false);
+        let held_fn = || flag.load(SeqCst);
+        let env = RunnerEnv { held: &held_fn, job: Some(&job), keepalive_every: MS(300) };
+        let (s0, _) = counts();
+        let results = std::thread::scope(|sc| {
+            let hs: Vec<_> = outs.iter().map(|o| {
+                let (env, o) = (&env, o.as_str());
+                sc.spawn(move || run_proxy_ffmpeg_with(test_cmd(o, 30), o, &|| false, &|| {}, env))
+            }).collect();
+            assert!(wait_until(Duration::from_secs(5), || outs.iter().all(|o| size(o) > 0)), "both started");
+            flag.store(true, SeqCst);
+            assert!(wait_until(Duration::from_secs(3), || counts().0 == s0 + 2), "both suspended");
+            job.close();
+            hs.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        for (o, r) in outs.iter().zip(results.iter()) {
+            // The job ends processes with exit code 0, so judge by what it left behind: a 30 s encode cut short.
+            assert!(r.status.is_some() && !r.cancelled, "{} ended by the job: {:?}", o, r.status);
+            assert!(media_secs(o) < 10.0, "{} was cut short, got {} s", o, media_secs(o));
+            assert!(std::fs::remove_file(o).is_ok(), "{} child gone", o);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cancel_right_after_the_wait_spawns_nothing() {
+        let _g = serial();
+        let d = scratch("caw");
+        let out = d.join("a.ts").to_string_lossy().to_string();
+        let held_until = Instant::now() + MS(600); // under the 2 s cancel cadence: only the post-wait check can cancel
+        let held_fn = move || Instant::now() < held_until;
+        let env = RunnerEnv { held: &held_fn, job: None, keepalive_every: MS(300) };
+        let outcome = run_proxy_ffmpeg_with(test_cmd(&out, 30), &out, &|| true, &|| {}, &env);
+        assert!(outcome.cancelled && outcome.status.is_none() && outcome.spawn_error.is_none());
+        assert!(!std::path::Path::new(&out).exists(), "no ffmpeg was started");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn keepalive_runs_at_once_when_a_child_is_suspended() {
+        let _g = serial();
+        let d = scratch("kas");
+        let out = d.join("a.ts").to_string_lossy().to_string();
+        let job = KillJob::new().expect("job object");
+        let flag = AtomicBool::new(false);
+        let held_fn = || flag.load(SeqCst);
+        let ka = AtomicUsize::new(0);
+        let env = RunnerEnv { held: &held_fn, job: Some(&job), keepalive_every: Duration::from_secs(3600) };
+        let (s0, _) = counts();
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| run_proxy_ffmpeg_with(test_cmd(&out, 3), &out, &|| false, &|| { ka.fetch_add(1, SeqCst); }, &env));
+            assert!(wait_until(Duration::from_secs(5), || size(&out) > 0));
+            assert_eq!(ka.load(SeqCst), 0, "nothing before the hold");
+            flag.store(true, SeqCst);
+            assert!(wait_until(Duration::from_secs(3), || counts().0 == s0 + 1), "suspended");
+            assert_eq!(ka.load(SeqCst), 1, "keepalive ran at the moment of suspension (period is 1 h)");
+            flag.store(false, SeqCst);
+            let o = h.join().unwrap();
+            assert!(o.status.map(|s| s.success()).unwrap_or(false));
+        });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_helper_run_in_a_job_ends_when_the_job_closes() {
+        let _g = serial();
+        let job = KillJob::new().expect("job object");
+        let mut c = std::process::Command::new(ffmpeg_exe());
+        c.args(["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25",
+            "-t", "30", "-f", "null", "-"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let t = Instant::now();
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| run_bg_helper_in(c, false, Some(&job)));
+            std::thread::sleep(MS(1500));
+            job.close();
+            let r = h.join().unwrap();
+            assert!(r.is_ok());
+        });
+        assert!(t.elapsed() < Duration::from_secs(8), "a 30 s helper ended when the job closed, took {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_helper_waits_while_held_and_runs_when_released() {
+        let _g = serial();
+        // background_held() is driven through the real hold state with a render probe forced off.
+        *RENDER_FLAG.lock().unwrap() = Some((Instant::now() + Duration::from_secs(60), false));
+        set_hold(true, Instant::now());
+        let t = Instant::now();
+        let h = std::thread::spawn(|| {
+            let mut c = std::process::Command::new(ffmpeg_exe());
+            c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=0.2:size=64x64:rate=5", "-f", "null", "-"])
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            run_bg_helper_in(c, true, None)
+        });
+        std::thread::sleep(MS(800));
+        assert!(!h.is_finished(), "still waiting while held");
+        set_hold(false, Instant::now());
+        let r = h.join().unwrap().unwrap();
+        assert!(r.status.success());
+        assert!(t.elapsed() >= MS(800));
+        *RENDER_FLAG.lock().unwrap() = None;
     }
 }
