@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 
 interface TrimBarProps {
   durationMs: number;
@@ -22,6 +22,24 @@ interface TrimBarProps {
    * StickyFilmStrip). Presence enables the drag; absence leaves the region non-draggable.
    */
   onDragCutStart?: () => void;
+  /**
+   * #42 (Film view): the cut's saved start/end. While a handle moves away from them, the
+   * footage being removed is shaded and the change in seconds is shown.
+   */
+  originalInMs?: number;
+  originalOutMs?: number;
+  /**
+   * #42: called instead of onCommit when a drag is abandoned (Escape, or the pointer is lost).
+   * Presence enables Escape-to-cancel; absence keeps the old behaviour.
+   */
+  onCancel?: () => void;
+  /** #42: hide the playhead line (Film view, when the player is not on this cut). */
+  hidePlayhead?: boolean;
+}
+
+function fmtDelta(ms: number): string {
+  const s = Math.abs(ms) / 1000;
+  return `${ms < 0 ? "-" : "+"}${s.toFixed(1)} s`;
 }
 
 function fmtMs(ms: number): string {
@@ -48,12 +66,41 @@ export function TrimBar({
   onSeek,
   alreadyCutRegions,
   onDragCutStart,
+  originalInMs,
+  originalOutMs,
+  onCancel,
+  hidePlayhead,
 }: TrimBarProps) {
   const trackRef = useRef<HTMLDivElement>(null);
   const dragGhostRef = useRef<HTMLDivElement>(null);
   const dragging = useRef<"in" | "out" | null>(null);
   // track whether a drag actually moved (suppress click after drag)
   const didDrag = useRef(false);
+  // #42: the element holding pointer capture, and the Escape listener for the current drag.
+  const captureEl = useRef<{ el: HTMLDivElement; pointerId: number } | null>(null);
+  const escListener = useRef<((e: KeyboardEvent) => void) | null>(null);
+
+  // #42: the bar can go away mid-drag (the cut is removed, the view changes).
+  useEffect(() => () => {
+    if (escListener.current) window.removeEventListener("keydown", escListener.current, true);
+  }, []);
+
+  function endDrag() {
+    dragging.current = null;
+    if (escListener.current) {
+      window.removeEventListener("keydown", escListener.current, true);
+      escListener.current = null;
+    }
+    const cap = captureEl.current;
+    captureEl.current = null;
+    if (cap && cap.el.hasPointerCapture(cap.pointerId)) cap.el.releasePointerCapture(cap.pointerId);
+  }
+
+  function cancelDrag() {
+    if (!dragging.current) return;
+    endDrag();
+    onCancel?.();
+  }
 
   function msFromClientX(clientX: number): number {
     const track = trackRef.current;
@@ -81,9 +128,22 @@ export function TrimBar({
   ) {
     e.preventDefault();
     e.stopPropagation(); // don't fire track click
+    if (!e.isPrimary) return; // a second touch must not start a drag that its own release cannot end
     didDrag.current = false;
     dragging.current = handle;
-    (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
+    const el = e.currentTarget as HTMLDivElement;
+    el.setPointerCapture(e.pointerId);
+    captureEl.current = { el, pointerId: e.pointerId };
+    if (onCancel) {
+      const onKey = (ev: KeyboardEvent) => {
+        if (ev.key !== "Escape") return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        cancelDrag();
+      };
+      escListener.current = onKey;
+      window.addEventListener("keydown", onKey, true);
+    }
   }
 
   function onHandlePointerMove(e: React.PointerEvent<HTMLDivElement>) {
@@ -98,10 +158,17 @@ export function TrimBar({
   }
 
   function onHandlePointerUp(e: React.PointerEvent<HTMLDivElement>) {
-    if (!dragging.current) return;
-    dragging.current = null;
-    (e.currentTarget as HTMLDivElement).releasePointerCapture(e.pointerId);
+    if (!dragging.current || !e.isPrimary) return;
+    endDrag();
     onCommit();
+  }
+
+  // #42: the pointer was taken away mid-drag (e.g. a system gesture). Film view puts the old
+  // points back; Clip view (no onCancel) keeps the old behaviour of ending the drag silently.
+  function onHandlePointerCancel() {
+    if (!dragging.current) return;
+    if (onCancel) cancelDrag();
+    else endDrag();
   }
 
   // --- Handle click-to-seek ---
@@ -125,6 +192,16 @@ export function TrimBar({
   const inLabelPct = clampLabelPct(inPct);
   const outLabelPct = clampLabelPct(outPct);
 
+  // #42: footage removed from the saved cut while dragging (start moved later / end earlier),
+  // and the signed change at each end (negative = shorter).
+  const pct = (ms: number) => (durationMs > 0 ? (ms / durationMs) * 100 : 0);
+  const inDelta = originalInMs !== undefined ? originalInMs - inMs : 0;   // + = longer
+  const outDelta = originalOutMs !== undefined ? outMs - originalOutMs : 0;
+  const removedIn = originalInMs !== undefined && inMs > originalInMs
+    ? { left: pct(originalInMs), width: pct(inMs) - pct(originalInMs) } : null;
+  const removedOut = originalOutMs !== undefined && outMs < originalOutMs
+    ? { left: pct(outMs), width: pct(originalOutMs) - pct(outMs) } : null;
+
   return (
     <div className="w-full select-none" data-testid="trim-bar">
 
@@ -144,6 +221,7 @@ export function TrimBar({
           style={{ left: `${inLabelPct}%`, bottom: 0 }}
         >
           {fmtMs(inMs)}
+          {inDelta !== 0 && <span data-testid="trim-delta-in" className={inDelta < 0 ? "text-red-400" : "text-[#e5e5e5]"}> {fmtDelta(inDelta)}</span>}
         </span>
         {/* OUT handle floating label */}
         <span
@@ -151,6 +229,7 @@ export function TrimBar({
           style={{ left: `${outLabelPct}%`, bottom: 0 }}
         >
           {fmtMs(outMs)}
+          {outDelta !== 0 && <span data-testid="trim-delta-out" className={outDelta < 0 ? "text-red-400" : "text-[#e5e5e5]"}> {fmtDelta(outDelta)}</span>}
         </span>
       </div>
 
@@ -244,10 +323,20 @@ export function TrimBar({
           }}
         />
 
+        {/* #42: footage being removed from the saved cut — red tint over the dimmed region, z-3 */}
+        {[removedIn, removedOut].map((r, i) => r && (
+          <div
+            key={`removed-${i}`}
+            data-testid={i === 0 ? "trim-removed-in" : "trim-removed-out"}
+            className="absolute top-0 h-full pointer-events-none"
+            style={{ left: `${r.left}%`, width: `${r.width}%`, background: "rgba(248,113,113,0.30)", zIndex: 3 }}
+          />
+        ))}
+
         {/* Playhead — 4px line + downward triangle pip at top — z-10 */}
         <div
           className="absolute top-0 h-full pointer-events-none"
-          style={{ left: `${playheadPct}%`, zIndex: 10, transform: "translateX(-50%)" }}
+          style={{ left: `${playheadPct}%`, zIndex: 10, transform: "translateX(-50%)", display: hidePlayhead ? "none" : undefined }}
         >
           {/* Downward triangle pip above track */}
           <div
@@ -269,9 +358,11 @@ export function TrimBar({
         <div
           className="absolute top-0 h-full w-3 bg-[#FF8A65] rounded-sm cursor-ew-resize flex items-center justify-center touch-none hover:bg-[#ff9e7a] transition-colors"
           style={{ left: `calc(${inPct}% - 6px)`, zIndex: 20 }}
+          data-testid="trim-handle-in"
           onPointerDown={(e) => onHandlePointerDown(e, "in")}
           onPointerMove={onHandlePointerMove}
           onPointerUp={onHandlePointerUp}
+          onPointerCancel={onHandlePointerCancel}
           onClick={(e) => onHandleClick(e, "in")}
         >
           <div className="w-px h-5 bg-[#0a0a0a]/50 rounded-full" />
@@ -281,9 +372,11 @@ export function TrimBar({
         <div
           className="absolute top-0 h-full w-3 bg-[#FF8A65] rounded-sm cursor-ew-resize flex items-center justify-center touch-none hover:bg-[#ff9e7a] transition-colors"
           style={{ left: `calc(${outPct}% - 6px)`, zIndex: 20 }}
+          data-testid="trim-handle-out"
           onPointerDown={(e) => onHandlePointerDown(e, "out")}
           onPointerMove={onHandlePointerMove}
           onPointerUp={onHandlePointerUp}
+          onPointerCancel={onHandlePointerCancel}
           onClick={(e) => onHandleClick(e, "out")}
         >
           <div className="w-px h-5 bg-[#0a0a0a]/50 rounded-full" />
@@ -292,6 +385,7 @@ export function TrimBar({
 
       <p className="text-xs text-[#e5e5e5] mt-1.5 text-center">
         Click track to seek &middot; drag handles to trim &middot; saves on release
+        {onCancel && <> &middot; Esc while dragging cancels</>}
       </p>
 
       {/* #9: dedicated drag-ghost element — see onDragStart above. Off-screen, reused

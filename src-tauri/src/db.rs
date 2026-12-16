@@ -480,6 +480,30 @@ pub fn update_clip_review(
     Ok(())
 }
 
+/// Trim-only save (#42): changes a clip's start and end and nothing else.
+/// Never touches focal, zoom, include, volume or order. Returns the affected row count.
+pub fn update_clip_trim(
+    clip_id: &str,
+    in_ms: Option<i64>,
+    out_ms: Option<i64>,
+) -> Result<usize, rusqlite::Error> {
+    let conn = Connection::open(db_path())?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.execute(
+        "UPDATE clips SET in_ms = ?1, out_ms = ?2 WHERE id = ?3",
+        params![in_ms, out_ms, clip_id],
+    )
+}
+
+/// A clip's current start (#42): `None` if the row no longer exists, `Some(None)` for "from 0".
+/// Read fresh by the media pass so a trim made while it runs is not overwritten.
+pub fn get_clip_in_ms(clip_id: &str) -> Result<Option<Option<i64>>, rusqlite::Error> {
+    let conn = Connection::open(db_path())?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.query_row("SELECT in_ms FROM clips WHERE id = ?1", params![clip_id], |r| r.get::<_, Option<i64>>(0))
+        .optional()
+}
+
 /// Update the per-clip audio volume multiplier (set by user in the Arrange screen, Clips tab).
 /// Clamps to 0.0-2.0 range.
 pub fn update_clip_volume(clip_id: &str, clip_volume: f64) -> Result<(), rusqlite::Error> {

@@ -11,7 +11,7 @@ use db::{
     delete_setting, get_all_settings, migrate_render_prefs,
     has_4k_clips, insert_clip, insert_job, insert_project, list_projects, rename_project,
     claim_clip_for_encoding, reset_all_encoding_claims, reset_done_with_missing_proxy, reset_stale_encoding_claims, reorder_clips, set_clip_proxy_status,
-    set_proxy_for_all_clips_with_path, update_clip_review,
+    set_proxy_for_all_clips_with_path, update_clip_review, update_clip_trim, get_clip_in_ms,
     update_clip_thumbnail, update_clip_volume, update_clip_waveform, update_job_analysis,
     update_job_done, update_job_error, update_job_progress, update_job_stage, Clip, ClipMeta, Job, ProjectSummary,
     ProjectWithClips,
@@ -313,6 +313,11 @@ async fn regenerate_thumbnail_at_cmd(
     tokio::task::spawn_blocking(move || {
         let seek = at_ms as f64 / 1000.0;
         if let Some(data) = extract_thumbnail_piped(&local_path, seek) {
+            // #42: the start moved again while this frame was read (a second trim, an undo): that
+            // change takes its own picture, and this older one must not land on top of it.
+            if matches!(get_clip_in_ms(&clip_id), Ok(Some(now)) if now.unwrap_or(0) != at_ms) {
+                return;
+            }
             let _ = update_clip_thumbnail(&clip_id, &data);
             let _ = app.emit("thumbnail-progress", json!({
                 "projectId": project_id,
@@ -1676,6 +1681,32 @@ fn update_clip_review_cmd(
         .map_err(|e| format!("DB error (update clip review): {}", e))
 }
 
+/// Change only a clip's start and end (#42). Zoom, focal point, include, volume and order are untouched.
+#[tauri::command]
+fn update_clip_trim_cmd(clip_id: String, in_ms: Option<i64>, out_ms: Option<i64>) -> Result<(), String> {
+    if let Some(i) = in_ms {
+        if i < 0 {
+            return Err("Trim start is below 0".to_string());
+        }
+    }
+    if let Some(o) = out_ms {
+        if o < 0 {
+            return Err("Trim end is below 0".to_string());
+        }
+    }
+    if let (Some(i), Some(o)) = (in_ms, out_ms) {
+        if o - i < 500 {
+            return Err("Trim shorter than 0.5 s".to_string());
+        }
+    }
+    let n = update_clip_trim(&clip_id, in_ms, out_ms)
+        .map_err(|e| format!("DB error (update clip trim): {}", e))?;
+    if n == 0 {
+        return Err("Clip not found".to_string());
+    }
+    Ok(())
+}
+
 /// Update the per-clip audio volume multiplier (set by user in the Arrange screen, Clips tab).
 #[tauri::command]
 fn update_clip_volume_cmd(clip_id: String, clip_volume: f64) -> Result<(), String> {
@@ -3011,8 +3042,24 @@ async fn run_media_batch(app: AppHandle, project_id: String, clips: Vec<Clip>) {
         let clip_id = &clip.id;
         let src = &clip.local_path;
 
-        // Step 1: Thumbnail — always refresh from source (~1s)
-        if let Some(data) = extract_thumbnail_to_file(src, clip_id) {
+        // Step 1: Thumbnail — always refresh from source (~1s).
+        // #42: a cut in the film shows its own first frame (regenerate_thumbnail_at_cmd sets it on
+        // add and on a trim); refresh it at the cut's start, never at the source's fixed 1 s, or
+        // every pass (e.g. leaving Trim) puts the source's picture back on the cut's tile.
+        // The cut's start is read now, not from the list this pass started with: a trim made
+        // while the pass runs must not be overwritten by the old start's frame. A removed cut is skipped.
+        // Checked again after the read for the same reason.
+        let thumb = if clip.include == 1 {
+            match get_clip_in_ms(clip_id) {
+                Ok(Some(in_ms)) => extract_thumbnail_piped(src, in_ms.unwrap_or(0) as f64 / 1000.0)
+                    .filter(|_| matches!(get_clip_in_ms(clip_id), Ok(Some(now)) if now == in_ms)),
+                Ok(None) => None,
+                Err(_) => extract_thumbnail_piped(src, clip.in_ms.unwrap_or(0) as f64 / 1000.0),
+            }
+        } else {
+            extract_thumbnail_to_file(src, clip_id)
+        };
+        if let Some(data) = thumb {
             let _ = update_clip_thumbnail(clip_id, &data);
             let _ = app.emit("thumbnail-progress", json!({
                 "projectId": project_id,
@@ -3791,6 +3838,7 @@ pub fn run() {
             add_clips_cmd,
             rename_project_cmd,
             update_clip_review_cmd,
+            update_clip_trim_cmd,
             update_clip_volume_cmd,
             add_clip_cut_cmd,
             delete_clip_cmd,

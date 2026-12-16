@@ -31,6 +31,7 @@ import { getRenderPref } from "@/utils/renderStore";
 import { runSlotFade, rampVolumeDown, fadeKindFor } from "@/utils/filmCrossfade";
 import { slotReady, slotStale, primeSlot, CARD_WAIT_MAX_MS } from "@/utils/filmSlot";
 import { projectCache } from "@/utils/projectCache";
+import { trimParkMs, trimUndoStore, type TrimSide, type TrimUndo } from "@/utils/trimEdit";
 
 // U5c (Issue #2): fire-and-forget freeze-diagnostic trace. Appends to
 // %TEMP%\rushcut\playback-trace.log via diag_log_cmd so the last playback events
@@ -60,6 +61,20 @@ export default function Trimmer() {
   const [outMs, setOutMs] = useState(_firstSource?.out_ms ?? _firstSource?.duration_ms ?? 0);
   const [currentMs, setCurrentMs] = useState(_firstSource?.in_ms ?? 0);
   const [filmActiveId, setFilmActiveId] = useState<string | null>(null);
+  // #42: Film-view trim of the selected cut. Its own start/end values, kept apart from Clip
+  // view's inMs/outMs (which belong to the source clip and are saved on every clip switch).
+  const [filmTrim, setFilmTrim] = useState<{ cutId: string; inMs: number; outMs: number } | null>(null);
+  const [trimUndo, setTrimUndo] = useState<TrimUndo | null>(() => trimUndoStore.get(projectId ?? ""));
+  const trimDragRef = useRef<TrimSide | null>(null);          // which handle is being dragged
+  const trimDragValRef = useRef<{ cutId: string; inMs: number; outMs: number } | null>(null); // newest dragged points
+  const removedOnScreenRef = useRef<number | null>(null);     // film index of the cut on screen, just removed
+  const selectedIdRef = useRef<string | null>(null);          // Clip view's clip, current across awaits
+  const filmTrimOpenRef = useRef(false);                      // the trim bar is open on a cut
+  filmTrimOpenRef.current = filmTrim !== null;
+  const trimPreDragFilmMsRef = useRef(0);                      // where the player was when the drag began
+  const trimSeekRef = useRef<{ want: number | null; busy: boolean }>({ want: null, busy: false });
+  const trimParkRef = useRef<{ cutId: string; side: TrimSide } | null>(null); // park after the next clips change
+  const trimSavingRef = useRef(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [volume, setVolume] = useState(0.8);
   const volumeRef = useRef(0.8);
@@ -210,6 +225,11 @@ export default function Trimmer() {
   // (rAF advance, timeupdate, reconcile, the old element's pause event) may act on the old clip.
   // Cleared by the reveal, a newer seek, film-mode exit, unmount, or a load failure.
   const seekPendingRef = useRef<{ targetFilmMs: number; idx: number; slot: "a" | "b"; gen: number; reload: (srcUrl: string) => void } | null>(null);
+  // #42: a cross-clip seek made while paused (a strip click, the park after a trim) that has not
+  // shown its frame yet. Play pressed meanwhile calls `promote`, which turns it into a seek during
+  // playback (seekPendingRef, #278): needle held, watchdog, failure handling. The old slot is never
+  // started (pre-fix it played the hidden clip and the reveal paused it again).
+  const pausedSeekRef = useRef<{ slot: "a" | "b"; gen: number; promote: () => void; reload: (srcUrl: string) => void } | null>(null);
 
   useEffect(() => {
     if (!projectId) return;
@@ -352,21 +372,20 @@ export default function Trimmer() {
   }, [selectedClip?.id, selectedClip?.proxy_path]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const clip = selectedClip;
+  selectedIdRef.current = selectedClip?.id ?? null;
 
   const saveCurrentClip = useCallback(async () => {
     if (!clip || !projectId || isSaving.current) return;
+    // #42: the selected clip can be a cut that was just removed from the film: nothing to save, and
+    // the save would reject ("Clip not found") and block every later clip switch.
+    if (!clips.some((c) => c.id === clip.id)) return;
     isSaving.current = true;
     try {
-      const canonicalInclude = clips.find(c => c.id === clip.id)?.include ?? clip.include;
-      console.log("[trimmer] save clip", clip.id, { inMs, outMs, include: canonicalInclude });
-      await invoke("update_clip_review_cmd", {
+      console.log("[trimmer] save clip trim", clip.id, { inMs, outMs });
+      await invoke("update_clip_trim_cmd", {
         clipId: clip.id,
         inMs: inMs > 0 ? inMs : null,
         outMs: outMs < clip.duration_ms ? outMs : null,
-        focalX: null,
-        focalY: null,
-        zoomMode: null,
-        include: canonicalInclude,
       });
       const newInMs = inMs > 0 ? inMs : null;
       setClips((prev) =>
@@ -379,7 +398,7 @@ export default function Trimmer() {
     } finally {
       isSaving.current = false;
     }
-  }, [clip, projectId, inMs, outMs]);
+  }, [clip, clips, projectId, inMs, outMs]);
 
   async function handlePantrySelect(newClip: Clip) {
     // #177: a deliberate pantry click in film mode wins over the playback-following highlight:
@@ -689,7 +708,23 @@ export default function Trimmer() {
       filmPlayIdxRef.current = clamped;
     }
 
+    // #42: the cut on screen, or the one a jump is still loading, was removed: stop, and show the cut
+    // that took its place (see the [clips] effect). Otherwise the player goes on showing the removed
+    // cut, or brings it up a moment later, under the next cut's name.
+    const loadingSlot = (pausedSeekRef.current ?? seekPendingRef.current)?.slot ?? null;
+    const inPlayer = [activeFilmSlotRef.current, loadingSlot].some((sl) => sl !== null && getFilmVideo(sl)?.dataset.clipId === cutClip.id);
+    if (viewMode === "film" && inPlayer) {
+      pauseFilmForTrim();
+      dropPendingSeek();
+      removedOnScreenRef.current = inFilm.findIndex((c) => c.id === cutClip.id);
+    }
     setClips(prev => prev.filter(c => c.id !== cutClip.id));
+    // #42: a removed cut takes its trim selection, any drag on it and its undo point with it.
+    if (filmTrim?.cutId === cutClip.id) {
+      endTrimDrag();
+      setFilmTrim(null);
+    }
+    if (projectId) { trimUndoStore.forgetCut(projectId, cutClip.id); setTrimUndo(trimUndoStore.get(projectId)); }
     try {
       await invoke("delete_clip_cmd", { clipId: cutClip.id });
     } catch (err) {
@@ -785,6 +820,218 @@ export default function Trimmer() {
     setFilmActiveId(filmClip.id);
   }
 
+  // ── #42: trimming the selected cut in Film view ────────────────────────────────────────
+  const cutStartMs = (c: Clip) => c.in_ms ?? 0;
+  const cutEndMs = (c: Clip) => c.out_ms ?? c.duration_ms;
+
+  function showTrimToast(msg: string) {
+    setToast(msg);
+    setTimeout(() => setToast(null), 4000);
+  }
+
+  /** Stop film playback (including a card hold) so a trim edit is never racing the player. */
+  function pauseFilmForTrim() {
+    stopCardHoldTicker();
+    cardHoldAutoplayRef.current = false;
+    filmVideoARef.current?.pause();
+    filmVideoBRef.current?.pause();
+    setIsPlaying(false);
+    isPlayingRef.current = false;
+  }
+
+  /** Film-view click on a cut: pause, move the player to the cut's start, open its trim bar. */
+  function selectFilmCut(clipId: string) {
+    const idx = inFilmRef.current.findIndex((c) => c.id === clipId);
+    setFilmActiveId(clipId);
+    if (idx < 0 || trimDragRef.current) return;
+    const cut = inFilmRef.current[idx];
+    pauseFilmForTrim();
+    setFilmTrim({ cutId: cut.id, inMs: cutStartMs(cut), outMs: cutEndMs(cut) });
+    const item = clipItem(filmSeqRef.current, idx);
+    seekFilmTo(item ? item.filmStartMs : 0, false, true);
+  }
+
+  function closeFilmTrim() {
+    if (trimDragRef.current) return;
+    setFilmTrim(null);
+    setFilmActiveId(null);
+  }
+
+  /** The film slot showing `cutId` right now, if any (active slot only: it is the visible one). */
+  function trimSlotFor(cutId: string): HTMLVideoElement | null {
+    const slot = activeFilmSlotRef.current;
+    const v = slot ? getFilmVideo(slot) : null;
+    if (!v || v.dataset.clipId !== cutId || v.dataset.errored === "1" || v.readyState < 1) return null;
+    return v;
+  }
+
+  /** Show the frame at `ms` while dragging: one seek at a time, the latest position wins (#42 step 3). */
+  function previewTrimFrame(cutId: string, ms: number) {
+    const st = trimSeekRef.current;
+    st.want = ms;
+    const v = trimSlotFor(cutId);
+    if (!v || st.busy) return;
+    const go = () => {
+      if (st.want == null) { st.busy = false; return; }
+      const t = st.want;
+      st.want = null;
+      st.busy = true;
+      v.addEventListener("seeked", () => { st.busy = false; if (st.want != null && trimDragRef.current) go(); }, { once: true });
+      isSeekingRef.current = true;
+      v.currentTime = t / 1000;
+      setCurrentMs(t);
+    };
+    go();
+  }
+
+  function handleFilmTrimChange(side: TrimSide, ms: number) {
+    if (!filmTrim || trimSavingRef.current) return;
+    if (!trimDragRef.current) {
+      trimDragRef.current = side;
+      trimDragValRef.current = filmTrim;
+      trimPreDragFilmMsRef.current = seqClockRef.current.seqTimeMs;
+      pauseFilmForTrim();
+      // Played on to another clip (or a title card) since selecting: bring this cut back first.
+      if (cardHoldRef.current || !trimSlotFor(filmTrim.cutId)) {
+        const idx = inFilmRef.current.findIndex((c) => c.id === filmTrim.cutId);
+        const item = clipItem(filmSeqRef.current, idx);
+        if (item) seekFilmTo(item.filmStartMs, false, true);
+      } else {
+        dropPendingSeek(); // a jump to another cut still loading must not appear over the drag
+      }
+    }
+    // The ref holds the newest position: a release can arrive before React has rendered the last move.
+    const base = trimDragValRef.current ?? filmTrim;
+    const val = side === "in" ? { ...base, inMs: ms } : { ...base, outMs: ms };
+    trimDragValRef.current = val;
+    setFilmTrim(val);
+    // The end handle previews the cut's last frame, one frame before the new end.
+    previewTrimFrame(filmTrim.cutId, side === "in" ? ms : Math.max(0, ms - 34));
+  }
+
+  function endTrimDrag(): TrimSide | null {
+    const side = trimDragRef.current;
+    trimDragRef.current = null;
+    trimDragValRef.current = null;
+    trimSeekRef.current = { want: null, busy: false };
+    return side;
+  }
+
+  /** Escape or a lost pointer: put the old points back and return the player to where it was. */
+  function cancelFilmTrim() {
+    const side = endTrimDrag();
+    const cut = clips.find((c) => c.id === filmTrim?.cutId);
+    if (!cut) return;
+    setFilmTrim({ cutId: cut.id, inMs: cutStartMs(cut), outMs: cutEndMs(cut) });
+    if (side) seekFilmTo(trimPreDragFilmMsRef.current, false, true);
+  }
+
+  /**
+   * Clip view can have this very cut selected (when its source clip was removed from the project).
+   * Its trim bar keeps its own copy of the points and saves them on the next clip switch, which
+   * would put the old trim back, so keep that copy in step.
+   */
+  function syncClipViewTrim(cut: Clip, i: number | null, o: number | null) {
+    if (selectedIdRef.current !== cut.id) return;
+    setSelectedClip((prev) => (prev?.id === cut.id ? { ...prev, in_ms: i, out_ms: o } : prev));
+    setInMs(i ?? 0);
+    setOutMs(o ?? cut.duration_ms);
+  }
+
+  /**
+   * Save a cut's new start and end. Updates the screen and the project cache first, rolls both
+   * back with a visible error if the save fails, and parks the player before the changed join.
+   * Returns whether the save succeeded.
+   */
+  async function applyCutTrim(cut: Clip, inMs: number | null, outMs: number | null, side: TrimSide): Promise<boolean> {
+    if (!projectId) return false;
+    trimSavingRef.current = true;
+    const withTrim = (list: Clip[], i: number | null, o: number | null) =>
+      list.map((c) => (c.id === cut.id ? { ...c, in_ms: i, out_ms: o } : c));
+    const next = withTrim(clips, inMs, outMs);
+    setClips(next);
+    projectCache.set(projectId, { name: projectName, clips: next });
+    syncClipViewTrim(cut, inMs, outMs);
+    setFilmActiveId(cut.id);
+    setFilmTrim({ cutId: cut.id, inMs: inMs ?? 0, outMs: outMs ?? cut.duration_ms });
+    trimParkRef.current = { cutId: cut.id, side };
+    try {
+      await invoke("update_clip_trim_cmd", { clipId: cut.id, inMs, outMs });
+    } catch (err) {
+      console.error("[trimmer] trim save failed, putting the cut back", err);
+      // Only this cut goes back: anything else that changed while the save ran is kept. The cache is
+      // put back on its own, so it is right even if the screen was left meanwhile.
+      setClips((prev) => withTrim(prev, cut.in_ms, cut.out_ms));
+      const cached = projectCache.get(projectId);
+      if (cached) projectCache.set(projectId, { ...cached, clips: withTrim(cached.clips, cut.in_ms, cut.out_ms) });
+      syncClipViewTrim(cut, cut.in_ms, cut.out_ms);
+      setFilmTrim({ cutId: cut.id, inMs: cutStartMs(cut), outMs: cutEndMs(cut) });
+      trimParkRef.current = { cutId: cut.id, side };
+      showTrimToast("Could not save the trim. The cut is back as it was.");
+      return false;
+    } finally {
+      trimSavingRef.current = false;
+    }
+    // A new start needs a new tile picture (reuses the #11 thumbnail command and event).
+    if ((inMs ?? 0) !== cutStartMs(cut)) {
+      invoke("regenerate_thumbnail_at_cmd", {
+        projectId, clipId: cut.id, localPath: cut.local_path, atMs: inMs ?? 0,
+      }).catch(() => {});
+    }
+    return true;
+  }
+
+  /** Handle released: save the selected cut if its start or end changed, and keep one undo step. */
+  async function commitFilmTrim() {
+    const val = trimDragRef.current ? trimDragValRef.current ?? filmTrim : filmTrim;
+    const side = endTrimDrag();
+    if (!val || !projectId || trimSavingRef.current) return;
+    const cut = clips.find((c) => c.id === val.cutId && c.include === 1);
+    if (!cut) return;
+    const inMs = val.inMs > 0 ? val.inMs : null;
+    const outMs = val.outMs < cut.duration_ms ? val.outMs : null;
+    const inChanged = (inMs ?? 0) !== cutStartMs(cut);
+    const outChanged = (outMs ?? cut.duration_ms) !== cutEndMs(cut);
+    if (!inChanged && !outChanged) {
+      if (side) seekFilmTo(trimPreDragFilmMsRef.current, false, true); // undo the drag preview's seek
+      return;
+    }
+    const changedSide: TrimSide = side ?? (inChanged ? "in" : "out");
+    const ok = await applyCutTrim(cut, inMs, outMs, changedSide);
+    if (ok) {
+      const entry: TrimUndo = { cutId: cut.id, inMs: cut.in_ms, outMs: cut.out_ms, side: changedSide };
+      trimUndoStore.set(projectId, entry);
+      setTrimUndo(entry);
+    }
+  }
+
+  /** One step back: both previous points of the last trimmed cut, parked at the same join. */
+  async function undoTrim() {
+    if (!projectId || trimSavingRef.current || trimDragRef.current) return;
+    const u = trimUndoStore.get(projectId);
+    const cut = u && clips.find((c) => c.id === u.cutId && c.include === 1);
+    if (!u || !cut) {
+      trimUndoStore.clear(projectId);
+      setTrimUndo(null);
+      return;
+    }
+    pauseFilmForTrim();
+    const ok = await applyCutTrim(cut, u.inMs, u.outMs, u.side);
+    if (ok) {
+      trimUndoStore.clear(projectId);
+      setTrimUndo(null);
+    }
+  }
+
+  /** Film-view trim bar track click: seek within the cut only (outside it is not in the film). */
+  function seekWithinTrimCut(ms: number) {
+    if (!filmTrim || trimDragRef.current) return;
+    const idx = inFilmRef.current.findIndex((c) => c.id === filmTrim.cutId);
+    const seq = filmSeqRef.current;
+    if (idx < 0 || !seq || ms < filmTrim.inMs || ms >= filmTrim.outMs) return;
+    seekFilmTo(mediaToFilm(seq, idx, ms));
+  }
+
   function togglePlay() {
     // #278: while a seek is loading, the active slot still holds the OLD clip -- never play or
     // pause that one. Pause/resume the incoming slot's load; the reveal reads the current intent.
@@ -845,6 +1092,20 @@ export default function Trimmer() {
       }
       diagLog(`315 toggle-during-entry-load intent=${isPlayingRef.current ? "play" : "pause"}`);
       return;
+    }
+
+    // #42: a paused cross-clip seek is still loading: carry on as a seek during playback.
+    const ps = pausedSeekRef.current;
+    if (viewMode === "film" && ps) {
+      pausedSeekRef.current = null;
+      if (slotGenRef.current[ps.slot] === ps.gen) {
+        setIsPlaying(true);
+        isPlayingRef.current = true;
+        ps.promote();
+        diagLog("42 play-during-paused-seek");
+        return;
+      }
+      // superseded: fall through to a normal toggle
     }
 
     const v = viewMode === "film"
@@ -1185,7 +1446,9 @@ export default function Trimmer() {
 
     // #278: seek during playback. Set the pending flag BEFORE pausing, so the old element's native
     // 'pause' event does not read as the user pausing (see the onPause guards).
-    const duringPlay = pendingFilmMs !== undefined;
+    // #42: both change once if Play is pressed while a paused seek loads (startPending below).
+    let duringPlay = pendingFilmMs !== undefined;
+    let anchorMs = pendingFilmMs ?? 0;
     let thisGen = 0;
     const isCurrent = () =>
       filmModeRef.current && slotGenRef.current[targetSlot] === thisGen &&
@@ -1205,14 +1468,15 @@ export default function Trimmer() {
       // if we should be paused, undo the play() call now that we've revealed the frame.
       // #278: for a seek during playback read the CURRENT intent (the user may have paused).
       const playNow = duringPlay ? isPlayingRef.current : shouldPlay;
+      pausedSeekRef.current = null;
       if (playNow) setIsPlaying(true);
       else newV.pause();
       oldV?.pause();
       if (duringPlay) {
         // Re-anchor the clock to the frame actually on screen (never behind the click).
         const seq = filmSeqRef.current;
-        const presentedMs = presentedSec !== undefined && seq ? mediaToFilm(seq, idx, presentedSec * 1000) : pendingFilmMs;
-        anchorSeqClock(Math.max(pendingFilmMs, presentedMs));
+        const presentedMs = presentedSec !== undefined && seq ? mediaToFilm(seq, idx, presentedSec * 1000) : anchorMs;
+        anchorSeqClock(Math.max(anchorMs, presentedMs));
         resetFilmPlaybackRate();
         seekPendingRef.current = null;
       }
@@ -1220,6 +1484,9 @@ export default function Trimmer() {
       if (nextIdx < inFilmRef.current.length) {
         preloadIntoSlot(nextIdx, currentSlot);
       }
+      // #42: a trim drag brought this cut back on screen: catch up with where the handle is now.
+      const want = trimSeekRef.current.want;
+      if (trimDragRef.current && want != null && trimDragValRef.current?.cutId === filmClip.id) previewTrimFrame(filmClip.id, want);
     };
 
     // One load of the target clip. Called again (new generation) when the proxy fails and the source
@@ -1229,6 +1496,7 @@ export default function Trimmer() {
       const gen = slotGenRef.current[targetSlot];
       thisGen = gen;
       if (duringPlay && seekPendingRef.current) seekPendingRef.current.gen = gen;
+      if (!duringPlay && pausedSeekRef.current) pausedSeekRef.current.gen = gen;
       // Do NOT touch currentSlot's opacity — leave outgoing frame visible.
       stampSlot(newV, filmClip);
       if (srcUrl !== convertFileSrc(filmClip.proxy_path ?? filmClip.local_path)) newV.dataset.usingSource = "1";
@@ -1247,9 +1515,9 @@ export default function Trimmer() {
       newV.load();
     };
 
-    if (duringPlay) {
+    const startPending = () => {
       newV.muted = true; // the incoming clip stays silent until it is revealed
-      const pendObj = { targetFilmMs: pendingFilmMs, idx, slot: targetSlot, gen: 0, reload: load };
+      const pendObj = { targetFilmMs: anchorMs, idx, slot: targetSlot, gen: thisGen, reload: load };
       seekPendingRef.current = pendObj;
       oldV?.pause();
       // Bounded handover: a target that neither errors nor presents a frame must not freeze playback.
@@ -1262,6 +1530,21 @@ export default function Trimmer() {
         handleFilmSlotError(targetSlot);
       };
       window.setTimeout(watchdog, SEEK_HANDOVER_TIMEOUT_MS);
+    };
+    if (duringPlay) {
+      pausedSeekRef.current = null;
+      startPending();
+    } else {
+      pausedSeekRef.current = {
+        slot: targetSlot,
+        gen: 0,
+        reload: load,
+        promote: () => {
+          duringPlay = true;
+          anchorMs = seqClockRef.current.seqTimeMs; // paused, so still where the seek was aimed
+          startPending();
+        },
+      };
     }
     load(convertFileSrc(filmClip.proxy_path ?? filmClip.local_path));
   }
@@ -1713,6 +1996,24 @@ export default function Trimmer() {
       return;
     }
 
+    // #42: the same for a paused seek: proxy first, then the source, then give the seek up and go back
+    // to the clip still on screen, so Play works normally again.
+    const ps = pausedSeekRef.current;
+    if (ps && ps.slot === slot && ps.gen === gen) {
+      if (v.dataset.usingSource === "1" || !clip.proxy_path) {
+        console.warn("[film] paused seek target failed to load", clip.id);
+        dropPausedSeek();
+        const seqP = filmSeqRef.current;
+        const oldP = getFilmVideo(activeFilmSlotRef.current);
+        if (seqP) anchorSeqClock(mediaToFilm(seqP, filmPlayIdxRef.current, (oldP?.currentTime ?? 0) * 1000));
+        return;
+      }
+      v.dataset.usingSource = "1";
+      setProxyFallbackClipId(clip.id);
+      ps.reload(convertFileSrc(clip.local_path));
+      return;
+    }
+
     // #305: one failure can report itself more than once; this element is already being replaced.
     if (v.dataset.errored === "1") return;
     if (isActive && recoverActiveClip(clip)) return;
@@ -1752,11 +2053,16 @@ export default function Trimmer() {
   }
 
   function handleFilmTimeUpdate(slot: "a" | "b", currentTimeSec: number) {
+    // #42: while a trim handle is dragged the slot is parked on frames outside the saved cut
+    // (e.g. past its old end): that is a preview, not playback reaching the end of the cut.
+    if (trimDragRef.current) return;
     if (!filmModeRef.current || slot !== activeFilmSlotRef.current || seekPendingRef.current) return;
     const filmClip = inFilmRef.current[filmPlayIdxRef.current];
     if (!filmClip) return;
     const outSec = (filmClip.out_ms ?? filmClip.duration_ms) / 1000;
     if (currentTimeSec >= outSec) {
+      // #42: a late event from a cancelled end drag (paused, past the saved end) is not playback.
+      if (filmTrimOpenRef.current && !isPlayingRef.current) return;
       advanceFilmClip();
       return;
     }
@@ -1818,6 +2124,7 @@ export default function Trimmer() {
   /** #278: abandon a pending seek: drop its load (generation bump), stop the incoming element, and
    *  forget which clip it holds / unmute it, so a later promotion cold-loads it instead of playing it as is. */
   function dropPendingSeek() {
+    dropPausedSeek();
     const prevPending = seekPendingRef.current;
     if (!prevPending) return;
     slotGenRef.current[prevPending.slot]++;
@@ -1827,7 +2134,23 @@ export default function Trimmer() {
     seekPendingRef.current = null;
   }
 
-  function seekFilmTo(filmMs: number, forcePlay = false) {
+  /** #42: the same for a paused seek still loading. Returns the slot it was loading into, if any. */
+  function dropPausedSeek(): "a" | "b" | null {
+    const ps = pausedSeekRef.current;
+    pausedSeekRef.current = null;
+    if (!ps || slotGenRef.current[ps.slot] !== ps.gen) return null;
+    slotGenRef.current[ps.slot]++;
+    const pv = getFilmVideo(ps.slot);
+    pv?.pause();
+    if (pv) { delete pv.dataset.clipId; pv.muted = false; }
+    isSeekingRef.current = false;
+    return ps.slot;
+  }
+
+  function seekFilmTo(filmMs: number, forcePlay = false, forcePause = false) {
+    // #42: forcePause lands the seek paused whatever the (possibly stale) isPlaying state says --
+    // used by Film-view trimming, which pauses first and must not have the seek resume playback.
+    const playingNow = !forcePause && isPlaying;
     // #318: is the entry load still unrevealed? Read before the token is cleared below. No 5 s cap here
     // (unlike filmEntryLoadPending): a slow first load must still be cancelled by a later seek.
     const entryTok = filmEntryLoadRef.current;
@@ -1837,7 +2160,7 @@ export default function Trimmer() {
     // #150: forcePlay lets a caller (the end-of-film restart-from-beginning fix in
     // togglePlay) start playback even though isPlaying is currently false — the normal
     // nav/click callers never pass this and keep relying on the current play state.
-    const wasPlaying = forcePlay || isPlaying;
+    const wasPlaying = forcePlay || playingNow;
     // #165: `filmMs` is already telescoped render-time (strip domain) -- anchor the
     // sequence clock straight to it. Covers every branch below (card park, same-clip
     // seek, cross-slot seek); reconcile() corrects any sub-frame seek-landing error
@@ -1845,6 +2168,7 @@ export default function Trimmer() {
     cancelPreviewFades(); // #197: a seek ends any running crossfade and re-arms the end-of-clip advance
     // #278: a newer seek supersedes a pending one: drop its load (generation bump) and stop the
     // incoming element it was loading.
+    const droppedSlot = dropPausedSeek();
     dropPendingSeek();
     anchorSeqClock(filmMs);
     resetFilmPlaybackRate();
@@ -1860,7 +2184,7 @@ export default function Trimmer() {
     const hit = items.find((it, k) => filmMs < it.filmEndMs || k === items.length - 1);
     if (!hit) return;
 
-    if (hit.kind === "card" && hit.card && isPlaying && !forcePlay) {
+    if (hit.kind === "card" && hit.card && playingNow && !forcePlay) {
       // #278: a seek onto a card during playback plays THROUGH it (owner, 2026-12-04), like the
       // natural advance: the autoplay card-hold path, ticking from the clicked offset, then the
       // pending promotion into the next clip. cardHoldAutoplayRef BEFORE pause() (see #150).
@@ -1925,7 +2249,10 @@ export default function Trimmer() {
       diagLog(`318 seek-cancels-entry slot=${entrySlot} idx=${i}`);
     }
 
-    if (!entrySlot && filmPlayIdxRef.current === i && activeFilmSlotRef.current && getFilmVideo(activeFilmSlotRef.current)?.dataset.errored !== "1") {
+    // #42: the slot must really hold this clip. The index alone is not proof: after the cut on screen is
+    // removed, or while a leading card has the next clip ready, it names a different one.
+    const activeV = getFilmVideo(activeFilmSlotRef.current);
+    if (!entrySlot && filmPlayIdxRef.current === i && activeV && activeV.dataset.errored !== "1" && activeV.dataset.clipId === clips_[i].id) {
       // Same clip — just seek within it; onSeeked resets isSeekingRef.
       const v = getFilmVideo(activeFilmSlotRef.current);
       if (v) {
@@ -1936,12 +2263,14 @@ export default function Trimmer() {
         // already-true isPlaying, so the same-clip case flips state too, not just the video.
         if (wasPlaying) v.play().then(() => setIsPlaying(true)).catch(() => {});
       }
+      // #42: the cancelled load had replaced the next clip's preload: put that back.
+      if (droppedSlot && droppedSlot !== activeFilmSlotRef.current && i + 1 < clips_.length) preloadIntoSlot(i + 1, droppedSlot);
     } else {
       // Different clip — Option H: cross-slot load with rVFC mediaTime gate.
       // Loads into the OPPOSITE slot while outgoing frame stays visible;
       // swap only when the new slot's compositor frame is at/near seekTo.
       // onReady resets isSeekingRef and reconciles play state.
-      crossSeekToClip(i, seekToMs, wasPlaying, isPlayingRef.current && !forcePlay ? filmMs : undefined);
+      crossSeekToClip(i, seekToMs, wasPlaying, !forcePause && isPlayingRef.current && !forcePlay ? filmMs : undefined);
     }
   }
 
@@ -2154,6 +2483,36 @@ export default function Trimmer() {
     };
   }, [viewMode]);
 
+  // #42: a Film-view trim selection never carries across a Clip/Film switch.
+  useEffect(() => {
+    trimDragRef.current = null;
+    trimDragValRef.current = null;
+    trimParkRef.current = null;
+    trimSeekRef.current = { want: null, busy: false };
+    setFilmTrim(null);
+  }, [viewMode]);
+
+  // #42: after a trim (or its undo or a failed save) changed the cut list, park the player just
+  // before the changed join, paused, so one press of Play shows it. Runs after the render that
+  // rebuilt inFilmRef / filmSeqRef from the new clips.
+  useEffect(() => {
+    const park = trimParkRef.current;
+    trimParkRef.current = null;
+    const removed = removedOnScreenRef.current;
+    removedOnScreenRef.current = null;
+    if (removed !== null && viewMode === "film" && filmSeqRef.current) {
+      const item = clipItem(filmSeqRef.current, Math.min(removed, inFilmRef.current.length - 1));
+      if (item) seekFilmTo(item.filmStartMs, false, true);
+      return;
+    }
+    if (!park || viewMode !== "film") return;
+    const idx = inFilmRef.current.findIndex((c) => c.id === park.cutId);
+    const seq = filmSeqRef.current;
+    if (idx < 0 || !seq) return;
+    seekFilmTo(trimParkMs(seq, idx, park.side), false, true);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clips]);
+
   // Enter/exit film mode
   useEffect(() => {
     filmModeRef.current = viewMode === "film";
@@ -2208,6 +2567,13 @@ export default function Trimmer() {
   filmIdsRef.current = inFilm.map((c) => c.id);
   inFilmRef.current = inFilm;
   const inFilmCount = inFilm.length;
+  // #42: the cut open in Film view's trim bar, its position, and whether the player shows it now.
+  const filmTrimIdx = filmTrim ? inFilm.findIndex((c) => c.id === filmTrim.cutId) : -1;
+  const filmTrimCut = filmTrimIdx >= 0 ? inFilm[filmTrimIdx] : null;
+  const filmTrimOnScreen = !!filmTrimCut && !cardHold && inFilm[filmPlayIdx]?.id === filmTrimCut.id;
+  // While a drag has moved a point, the handle is the position: the playhead marker would only cover its label.
+  const filmTrimChanged = !!filmTrimCut && (filmTrim!.inMs !== (filmTrimCut.in_ms ?? 0) || filmTrim!.outMs !== (filmTrimCut.out_ms ?? filmTrimCut.duration_ms));
+  const trimUndoVisible = !!trimUndo && inFilm.some((c) => c.id === trimUndo.cutId);
   // #62: displayed runtime subtracts transition overlap (telescoped, like the render).
   const totalMs = effectiveFilmMs(inFilm, readTransitionConfig(projectId ?? ""), readPlacedCards(projectId ?? ""));
 
@@ -2313,6 +2679,9 @@ export default function Trimmer() {
     );
   }
 
+  // The file named under the player is the one on screen (Film view plays its own cut, not Clip view's).
+  const playerClip = viewMode === "film" ? inFilm[filmPlayIdx] ?? clip : clip;
+
   const clipControls = (
     <div className="flex flex-col w-full h-full gap-3 py-2 justify-center">
       <button
@@ -2413,7 +2782,7 @@ export default function Trimmer() {
               const cut = clips.find(c => c.id === clipId && c.include === 1);
               if (cut) handleFilmSelect(cut);
             } else {
-              setFilmActiveId(clipId);
+              selectFilmCut(clipId); // #42
             }
           }}
           onReorder={handleReorder}
@@ -2700,7 +3069,7 @@ export default function Trimmer() {
               title="Volume"
             />
             <span className="text-[10px] text-[#e5e5e5] ml-2 truncate">
-              {clip.filename} &middot; {clip.width}x{clip.height}
+              {playerClip.filename} &middot; {playerClip.width}x{playerClip.height}
             </span>
           </div>
 
@@ -2721,6 +3090,43 @@ export default function Trimmer() {
               />
             </div>
           )}
+
+          {/* #42: Film view -- trim the selected cut. Saves that cut only, on release. */}
+          {viewMode === "film" && filmTrimCut && (
+            <div className="w-full" data-testid="film-trim-panel">
+              <div className="flex items-center justify-between mb-1 px-1">
+                <span className="text-sm text-[#e5e5e5]" data-testid="film-trim-label">
+                  Trimming cut {filmTrimIdx + 1} of {inFilmCount} &middot; {filmTrimCut.filename}
+                </span>
+                <button
+                  type="button"
+                  data-testid="film-trim-done"
+                  onClick={closeFilmTrim}
+                  className="text-xs px-3 py-1 border border-white/30 rounded-md text-[#e5e5e5] hover:border-white/60 hover:bg-white/5 transition-colors"
+                >
+                  Done
+                </button>
+              </div>
+              <TrimBar
+                durationMs={filmTrimCut.duration_ms}
+                inMs={filmTrim!.inMs}
+                outMs={filmTrim!.outMs}
+                currentMs={currentMs}
+                hidePlayhead={!filmTrimOnScreen || filmTrimChanged}
+                waveformData={filmTrimCut.waveform_data ?? sourceClips.find(sc => sc.local_path === filmTrimCut.local_path)?.waveform_data}
+                alreadyCutRegions={clips
+                  .filter(c => c.include === 1 && c.local_path === filmTrimCut.local_path && c.id !== filmTrimCut.id)
+                  .map(c => ({ inMs: c.in_ms ?? 0, outMs: c.out_ms ?? c.duration_ms }))}
+                originalInMs={filmTrimCut.in_ms ?? 0}
+                originalOutMs={filmTrimCut.out_ms ?? filmTrimCut.duration_ms}
+                onInChange={(ms) => handleFilmTrimChange("in", ms)}
+                onOutChange={(ms) => handleFilmTrimChange("out", ms)}
+                onCommit={commitFilmTrim}
+                onCancel={cancelFilmTrim}
+                onSeek={seekWithinTrimCut}
+              />
+            </div>
+          )}
         </div>
 
         {/* Prev / Next / Add to Film — right column (w-48 matches effects panel below) */}
@@ -2737,6 +3143,17 @@ export default function Trimmer() {
               <p className="text-sm text-[#e5e5e5] text-center flex-shrink-0">
                 {inFilmCount} clip{inFilmCount !== 1 ? "s" : ""} in film
               </p>
+              {trimUndoVisible && (
+                <button
+                  type="button"
+                  data-testid="film-trim-undo"
+                  onClick={undoTrim}
+                  title="Available until you close RushCut"
+                  className="w-full py-3 border border-white/30 rounded-md text-sm text-[#e5e5e5] hover:border-white/60 hover:bg-white/5 transition-colors flex-shrink-0"
+                >
+                  Undo trim
+                </button>
+              )}
             </div>
           ) : (
             clipControls
