@@ -386,3 +386,5 @@ u = unknown.
 | D307 | #307 #272 | product | 2026-12-14 | forward | 2 | 0 | 63 | 879 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D310 | #310 #326 | tooling | 2026-12-14 | forward | 0 | 1 | 50 | 783 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D324 | #324 | tooling | 2026-12-14 | forward | 0 | 0 | 31 | 150 | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
+| D327 | #327 | product | 2026-12-17 | forward | unknown | unknown | 39 | 791 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) | pushed with #42 |
+| D42 | #42 | product | 2026-12-17 | forward | 0 | 0 | 45 | 812 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) | owner UI points filed as #339 (design preference, not corrections) |
