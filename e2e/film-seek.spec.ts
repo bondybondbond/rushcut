@@ -185,7 +185,12 @@ async function stopRecorder() {
   });
 }
 
-/** Click the strip track at fraction f of the content width (a real click event on the track). */
+/**
+ * Click the strip track at fraction f of the film plus 5 s (a real click event on the track). Measured
+ * from the tiles, not the scroll width: the blank space after the last clip is not always there (#42).
+ * All strip clicks here land on the time ruler (18px down): it seeks on every screen. Lower down a
+ * person hits a tile, and bare strip space in Film view deselects instead of seeking (#42).
+ */
 async function waitStripReady() {
   // The strip must be laid out (thumbnails loaded) before a fraction of it means anything: a click
   // on a still-narrow strip lands at the film start. Wait until its width is large and unchanged.
@@ -206,10 +211,14 @@ async function clickFrac(f: number, label?: string) {
     const track = document.querySelector('[data-testid="sticky-filmstrip"] > div') as HTMLElement;
     const inner = track.firstElementChild as HTMLElement;
     const r = track.getBoundingClientRect();
-    const contentX = inner.scrollWidth * frac;
+    const tiles = inner.querySelectorAll('[data-testid="filmstrip-clip"]');
+    const last = tiles[tiles.length - 1] as HTMLElement;
+    const lr = last.getBoundingClientRect();
+    const pad = (lr.width / Number(last.dataset.stampMs)) * 5000;
+    const contentX = (lr.right - r.left + track.scrollLeft + pad) * frac;
     track.scrollLeft = Math.max(0, contentX - r.width / 2);
     const x = Math.round(r.left + contentX - track.scrollLeft);
-    const y = Math.round(r.top + r.height * 0.7);
+    const y = Math.round(r.top + 18);
     if (lbl) ((window as unknown as { __rec: unknown[] }).__rec).push({ mark: lbl, t: performance.now() });
     track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: y }));
   }, f, label ?? null);
@@ -227,7 +236,7 @@ async function clickCard(label?: string) {
       cr = card.getBoundingClientRect();
     }
     const x = Math.round(cr.left + cr.width / 2);
-    const y = Math.round(tr.top + tr.height * 0.7);
+    const y = Math.round(tr.top + 18);
     if (lbl) ((window as unknown as { __rec: unknown[] }).__rec).push({ mark: lbl, t: performance.now() });
     track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: y }));
   }, label ?? null);
@@ -244,7 +253,7 @@ async function clickAheadOfNeedle(deltaMs: number, label?: string) {
     const pxPerMs = (hr.left - tr.left + track.scrollLeft) / Math.max(1, ms);
     const x = Math.round(hr.left + pxPerMs * d);
     if (lbl) ((window as unknown as { __rec: unknown[] }).__rec).push({ mark: lbl, t: performance.now() });
-    track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: Math.round(tr.top + tr.height * 0.7) }));
+    track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: Math.round(tr.top + 18) }));
   }, deltaMs, label ?? null);
 }
 
@@ -259,10 +268,14 @@ async function clickWhenClipAt(mediaMs: number, f: number): Promise<boolean> {
         const track = document.querySelector('[data-testid="sticky-filmstrip"] > div') as HTMLElement;
         const inner = track.firstElementChild as HTMLElement;
         const r = track.getBoundingClientRect();
-        const contentX = inner.scrollWidth * frac;
+        const tiles = inner.querySelectorAll('[data-testid="filmstrip-clip"]');
+        const last = tiles[tiles.length - 1] as HTMLElement;
+        const lr = last.getBoundingClientRect();
+        const pad = (lr.width / Number(last.dataset.stampMs)) * 5000;
+        const contentX = (lr.right - r.left + track.scrollLeft + pad) * frac;
         track.scrollLeft = Math.max(0, contentX - r.width / 2);
         const x = Math.round(r.left + contentX - track.scrollLeft);
-        track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: Math.round(r.top + r.height * 0.7) }));
+        track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: Math.round(r.top + 18) }));
         const rec = (window as unknown as { __rec: unknown[] }).__rec;
         rec.push({ mark: "click", t: performance.now() });
         done(true);
@@ -282,10 +295,14 @@ async function clickDuringOverlap(f: number): Promise<boolean> {
         const track = document.querySelector('[data-testid="sticky-filmstrip"] > div') as HTMLElement;
         const inner = track.firstElementChild as HTMLElement;
         const r = track.getBoundingClientRect();
-        const contentX = inner.scrollWidth * frac;
+        const tiles = inner.querySelectorAll('[data-testid="filmstrip-clip"]');
+        const last = tiles[tiles.length - 1] as HTMLElement;
+        const lr = last.getBoundingClientRect();
+        const pad = (lr.width / Number(last.dataset.stampMs)) * 5000;
+        const contentX = (lr.right - r.left + track.scrollLeft + pad) * frac;
         track.scrollLeft = Math.max(0, contentX - r.width / 2);
         const x = Math.round(r.left + contentX - track.scrollLeft);
-        track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: Math.round(r.top + r.height * 0.7) }));
+        track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: x, clientY: Math.round(r.top + 18) }));
         (window as unknown as { __rec: unknown[] }).__rec.push({ mark: "click", t: performance.now() });
         done(true);
       } else if (performance.now() - t0 > 20000) { clearInterval(iv); done(false); }

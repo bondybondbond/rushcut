@@ -189,7 +189,7 @@ async function clickCard(cardId: string, frac: number, label = "", plant = false
       document.body.appendChild(flash);
     }
     track.dispatchEvent(new MouseEvent("click", {
-      bubbles: true, clientX: Math.round(cr.left + cr.width * f), clientY: Math.round(tr.top + tr.height * 0.7),
+      bubbles: true, clientX: Math.round(cr.left + cr.width * f), clientY: Math.round(tr.top + 18),
     }));
     if (mk) (window as unknown as { __rec: unknown[] }).__rec.push({ mark: mk, t: performance.now() });
     if (flash) {
@@ -549,7 +549,7 @@ describe("#305/#300 the hand-over around a title card", () => {
             const tr = track.getBoundingClientRect();
             const hr = head.getBoundingClientRect();
             const pxPerMs = (hr.left - tr.left + track.scrollLeft) / film;
-            track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: Math.round(hr.left + pxPerMs * t.seekAheadMs), clientY: Math.round(tr.top + tr.height * 0.7) }));
+            track.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: Math.round(hr.left + pxPerMs * t.seekAheadMs), clientY: Math.round(tr.top + 18) }));
           }
           return { media, film };
         }, which, label, then ?? null)) as { media: number; film: number };

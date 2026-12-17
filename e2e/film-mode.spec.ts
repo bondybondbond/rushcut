@@ -334,7 +334,7 @@ describe("Film-mode playback — sequence-clock acceptance (#174)", () => {
       if (!track) return;
       const r = track.getBoundingClientRect();
       track.dispatchEvent(
-        new MouseEvent("click", { bubbles: true, clientX: Math.round(r.left + 4), clientY: Math.round(r.top + r.height / 2) }),
+        new MouseEvent("click", { bubbles: true, clientX: Math.round(r.left + 4), clientY: Math.round(r.top + 18) }),
       );
     });
     await browser.pause(800);
@@ -409,7 +409,7 @@ describe("Film-mode playback — sequence-clock acceptance (#174)", () => {
       if (!track) return;
       const r = track.getBoundingClientRect();
       track.dispatchEvent(
-        new MouseEvent("click", { bubbles: true, clientX: Math.round(r.right - 6), clientY: Math.round(r.top + r.height / 2) }),
+        new MouseEvent("click", { bubbles: true, clientX: Math.round(r.right - 6), clientY: Math.round(r.top + 18) }),
       );
     });
     await browser.pause(7000); // run past the end -> stopFilmPlayback

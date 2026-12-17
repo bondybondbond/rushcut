@@ -98,7 +98,7 @@ className="px-5 py-2.5 border border-white/30 text-[#e5e5e5] text-base rounded-m
 
 ### Micro-control pill (contextual UI chrome)
 
-Used for transient controls that appear conditionally inside a dense graphic component (e.g. the filmstrip "fit view" button). Single bordered pill containing an icon + label. Solid `bg-[#0a0a0a]` ensures it punches cleanly over any ruler or thumbnail content behind it. Uses `group` + `group-hover:` so the entire pill (icon + text) brightens as one unit.
+Used for transient controls that appear conditionally inside a dense graphic component (e.g. the filmstrip "Fit whole film" button). Single bordered pill containing an icon + label. Solid `bg-[#0a0a0a]` ensures it punches cleanly over any ruler or thumbnail content behind it. Uses `group` + `group-hover:` so the entire pill (icon + text) brightens as one unit.
 
 ```tsx
 <button
@@ -224,7 +224,7 @@ Chip active accent: `#99B3FF` (blue) — used for music mood, volume preset, tra
 Card color-swatch selected ring: `#FF8A65` (peach) — kept for card background pickers only.
 **Second peach exception (#149):** the Cards tab's "New card"/"Edit card" mode toggle also uses peach instead of blue — explicit user call, since this is the primary "what am I doing right now" signal on that screen and should read with the same visual weight as the "Add to film" CTA. See "Mid-roll cards" below. Do not extend peach to other mode-toggles without an explicit reason — it remains an exception, not the new default.
 
-**Chip text size: minimum `text-sm`.** Chips are readable interactive content — `text-sm` (14px) minimum, not `text-xs`. Note: `SettingsPanel.tsx` currently uses `text-xs` on its chips (pre-15e deviation); new screens must use `text-sm`. Micro-controls that are not chips (e.g. the filmstrip "fit view" button) may use `text-xs` (12px, the global minimum).
+**Chip text size: minimum `text-sm`.** Chips are readable interactive content — `text-sm` (14px) minimum, not `text-xs`. Note: `SettingsPanel.tsx` currently uses `text-xs` on its chips (pre-15e deviation); new screens must use `text-sm`. Micro-controls that are not chips (e.g. the filmstrip "Fit whole film" button) may use `text-xs` (12px, the global minimum).
 
 ```tsx
 {/* Active */}
@@ -1069,7 +1069,7 @@ A read-only proportional timeline rendered inside EditorShell's timeline row (Tr
 
 - Clip tile widths: `Math.max(40, Math.round(trimmedMs * pxPerMs))` — proportional to trimmed duration, min 40px.
 - Scroll container: `overflow-x-auto overflow-y-hidden`, scrollbar hidden (`[&::-webkit-scrollbar]:hidden`, `scrollbarWidth: none`).
-- Initial auto-fit: `ResizeObserver` sets `pxPerMs = containerWidth / totalMs` on first render only (`hasInitialized` ref prevents reset on clip changes).
+- Auto-fit (#42): every fit (first render, a clip or card added or removed, a length change that makes the film too long for the strip, a window resize while auto-fit is on, the "Fit whole film" button) uses `fitPxPerMs` (`src/utils/stripTrim.ts`): the largest scale at which every tile, at least 40px wide, plus its 2px gap fits the strip less the clip row's 2px border and the 8px the last trim handle reaches outside its tile. A cut made shorter keeps the scale, so the other cuts do not change size. While auto-fit is on the track has no blank space after the last clip, so a film that fits never scrolls sideways. A long film may go below the manual zoom minimum to fit. Only when the 40px tiles themselves cannot fit (too many cuts) does the strip scroll, at 8 px per second. A plain mouse wheel over the strip scrolls it sideways when it overflows.
 - Auto-scroll to end when a clip is added: compare `inFilm.length` to `prevFilmLengthRef.current` in a `useEffect`; call `requestAnimationFrame(() => el.scrollLeft = el.scrollWidth)`.
 - Zoom: Ctrl+scroll via non-passive `addEventListener("wheel", handler, {passive: false})`. Zoom range: `MIN_PX_PER_MS = 0.008` to `MAX_PX_PER_MS = 2.0`. Zoom-to-cursor: `scrollLeft = cursorX * ratio - (clientX - rectLeft)`.
 - Pan: middle mouse button OR left-drag on track background. Cursor state via direct `trackRef.current.style.cursor` mutation — no `useState` (prevents re-render jank).
@@ -1092,6 +1092,20 @@ A read-only proportional timeline rendered inside EditorShell's timeline row (Tr
 - Duration overlay: `text-[10px] text-white font-mono drop-shadow-sm` gradient footer (`bg-gradient-to-t from-black/80`).
 - **One duration per tile (#245).** The stamp on a clip or card tile shows its ON-RULER length (its tile width in time = full length minus the crossfade into the next item, none for the last item), shown to one decimal (`0:02.5`; whole seconds would drift from the ruler by up to a second per crossfade). So the stamps add up to the ruler total (each stamp is rounded to a tenth on its own, so an odd trim can differ from the exact total by under 0.05 s per tile; tile width is proportional to the stamp above the 40 px minimum tile width); a tile reading 0:04 takes 4 s off the timer. Never show a tile's full pre-overlap length on the strip. Tiles carry `data-stamp-ms` (unrounded) for tests.
 - Empty state: filmstrip SVG icon + `"No clips yet"` in `text-sm text-[#e5e5e5]/30`.
+
+### Trim handles on the film strip (#42)
+
+Trim's Film view only (the `trim` prop of `StickyFilmStrip`; Arrange, Sound and Clip view get none of this). Approved mock-up 2, 2026-12-16.
+
+- **Select:** a click on a cut selects it and shows a handle on each edge. Unselected tiles get a full-blue hover border. A click on empty strip space below the ruler, or Escape with no drag, deselects. The ruler row still seeks.
+- **Handles:** an overlay layer in the scroll track, a sibling of the clip row and playhead, never inside the sortable tiles. 12px bars in `#FF8A65` (white on hover and while dragged) with a 2px dark grip line, inside a 22px hit area that reaches 8px outside the tile. `cursor: ew-resize` (the whole document while dragging), `touch-action: none`. Hidden while a tile is being reordered. Testids `strip-handle-in` / `strip-handle-out`.
+- **Drag:** neighbours and the clip row never move until release. Footage taken off is a hatched overlay on the tile (`strip-removed`); footage added is drawn over the neighbour with the tile's own picture and a peach border (`strip-added`). A label above the handle gives the change in length, `-1.2 s` / `+0.5 s`, with ` - end of footage`, ` - start of footage` or ` - shortest` at a limit (`strip-delta`), kept inside the visible strip. The playhead, the Undo pill and "Fit whole film" are hidden during the drag. The player shows a `New start` / `New end` tag top-right (peach, dark text, `text-xs`, testid `film-trim-tag`).
+- **Edge scroll:** within 24px of the strip's edge, and part of the film off screen, the strip scrolls 8px per 16ms on its own timer, so it works with a still pointer.
+- **Limits:** the ends of the source footage; 0.5 s minimum.
+- **Narrow cuts:** a click zooms only when the cut is drawn narrower than the 40px minimum tile (zoom in to about 0.11 px/ms) or wider than 70% of the strip (zoom out to 60%); a ~250ms ease-out keeps the clicked point under the pointer and both handles at least 30px inside the view, and turns auto-fit off. "Fit whole film" returns to the overview. A cut lengthened past the strip's width zooms out to 60% after the release, so both handles stay in reach.
+- **Selected tile text:** under 62px wide the number and duration stamp hide (the handles cover them); wider, they sit right of the start handle.
+- **Undo:** one step. A pill `-1.2 s  Undo` (`strip-undo`) sits in the ruler row next to the changed cut, inside the visible strip and clear of the Fit button; the side-panel "Undo trim" button stays.
+- **After a release** the player rests on the cut's new first frame (start) or its last frame (end), paused, in the trimmed cut itself. Play continues from there. With a crossfade the end rests where the fade into the next cut begins on the strip.
 
 ### Bin icon (hover-reveal delete)
 

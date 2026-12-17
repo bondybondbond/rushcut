@@ -1,4 +1,5 @@
 import { useState, useEffect, useLayoutEffect, useRef, Fragment } from "react";
+import { flushSync } from "react-dom";
 import { VolumeX, Volume1 } from "lucide-react";
 import {
   DndContext,
@@ -21,6 +22,7 @@ import { fmtMs } from "@/utils/fmtMs";
 import { zoomLabel } from "@/utils/zoom";
 import { trimmedMs } from "@/utils/filmDuration";
 import { buildSequence } from "@/utils/sequenceClock";
+import { fitPxPerMs, selectZoom, dragEdge, type EdgeLimit } from "@/utils/stripTrim";
 
 const NO_TRANSITIONS: TransitionConfig = { between: "none", opening: "none", closing: "none", shuffleBetween: false };
 
@@ -54,6 +56,27 @@ export function cardTextColor(hex: string): string {
     return lum > 0.179 ? "#0a0a0a" : "#e5e5e5";
   }
   return "#e5e5e5";
+}
+
+/**
+ * #42: trim handles on the strip. Passed ONLY by Trim's Film view; without it nothing here renders
+ * and a tile click does not zoom (Arrange, Sound and Trim's Clip view are unchanged).
+ * `cutId` is the selected cut (null = Film view with nothing selected). `inMs` / `outMs` are its
+ * current start / end in source time. `onChange` reports the dragged edge as an absolute source time
+ * (only when it changed); `onCommit` fires once on release (also for a press that never moved);
+ * `onCancel` on Escape, a lost pointer or leaving the screen. `onDeselect` is a click on empty strip
+ * space below the ruler. `undo` puts an Undo pill next to the changed cut (`deltaMs` = its current
+ * length minus the length Undo would restore).
+ */
+export interface StripTrim {
+  cutId: string | null;
+  inMs: number;
+  outMs: number;
+  onChange: (side: "in" | "out", ms: number) => void;
+  onCommit: () => void;
+  onCancel: () => void;
+  onDeselect?: () => void;
+  undo?: { deltaMs: number; onUndo: () => void };
 }
 
 interface StickyFilmStripProps {
@@ -119,6 +142,8 @@ interface StickyFilmStripProps {
    * or back onto the card's own current gap, is rejected/no-oped before this fires.
    */
   onRepositionCard?: (cardId: string, beforeClipId: string | null) => void;
+  /** #42: trim handles on the strip (Trim's Film view only). */
+  trim?: StripTrim;
 }
 
 // Zoom range: ~8px/s minimum, 2000px/s maximum
@@ -129,7 +154,77 @@ const MIN_CLIP_WIDTH = 40;  // px — short clips still identifiable
 const RULER_HEIGHT = 20;    // px
 const CLIP_HEIGHT = 56;     // px
 const GAP_PX = 2;           // px between clips
-const TRAIL_PAD_MS = 5000;  // 5 s of blank scroll space after the last clip
+const TRAIL_PAD_MS = 5000;  // 5 s of blank scroll space after the last clip (not while auto-fit is on)
+// #42 geometry. The clip row has a 2px border, so tile 0 starts 2px in; the row sits below the
+// 8px top padding, the 20px ruler and a 2px gap.
+const BORDER_PX = 2;
+const ROW_TOP = 30;
+const HANDLE_HIT_W = 22;    // px hit area of a trim handle (12px bar inside it)
+const HANDLE_BAR_W = 12;
+const HANDLE_OVERHANG = 8;  // px the hit area reaches outside the tile; the fit leaves room for it after the last tile
+const EDGE_MARGIN = 30;     // px a selected cut keeps clear of the strip's edges
+const AUTOSCROLL_EDGE = 24; // px from the strip edge where a drag starts scrolling it
+const AUTOSCROLL_STEP = 8;  // px per 16 ms tick
+const TWEEN_MS = 250;
+const NARROW_SELECTED_PX = 62; // a selected tile narrower than this hides its number and stamp
+
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+
+/** "+0.5 s" / "-1.2 s": the change in length, one decimal. ASCII hyphen as the minus sign. */
+function fmtDeltaS(ms: number): string {
+  const t = Math.round(Math.abs(ms) / 100) / 10;
+  return `${ms < 0 ? "-" : "+"}${t.toFixed(1)} s`;
+}
+
+/** Hatched removed-footage fill. */
+const REMOVED_BG = "repeating-linear-gradient(135deg,#1c1c1c 0 5px,#0a0a0a 5px 10px)";
+
+/** ew-resize for the whole document during an edge drag. Returns the function that restores it. */
+function lockResizeCursor(): () => void {
+  const st = document.createElement("style");
+  st.textContent = "*{cursor:ew-resize !important}";
+  document.head.appendChild(st);
+  return () => { st.remove(); };
+}
+
+/**
+ * Swallow the one click that follows a handle drag (it would seek or deselect). Armed on pointer up;
+ * removed again almost at once so a later real click is never swallowed.
+ */
+function armClickSwallow() {
+  const swallow = (ev: MouseEvent) => { ev.stopPropagation(); ev.preventDefault(); };
+  window.addEventListener("click", swallow, { capture: true, once: true });
+  window.setTimeout(() => window.removeEventListener("click", swallow, true), 50);
+}
+
+/** What the strip draws for an edge drag (state, so it re-renders). */
+interface EdgeDragView {
+  cutId: string;
+  side: "in" | "out";
+  baseIn: number;
+  baseOut: number;
+  newIn: number;
+  newOut: number;
+  k: number; // px per ms at the start of the drag (the strip does not rescale during it)
+  limit: EdgeLimit;
+}
+
+/** The drag in progress (ref, for the window listeners). */
+interface EdgeDragState {
+  cutId: string;
+  side: "in" | "out";
+  pointerId: number;
+  startX: number; // clientX + scrollLeft at the press
+  clientX: number;
+  k: number;
+  baseIn: number;
+  baseOut: number;
+  duration: number;
+  lastMs: number; // last value sent to onChange
+  upSeen: boolean;
+  escaped: boolean;
+  cleanup: () => void;
+}
 
 interface SortableFilmTileProps {
   clip: Clip;
@@ -139,8 +234,12 @@ interface SortableFilmTileProps {
   stampMs: number;
   isActive: boolean;
   reorderable: boolean;
-  onSelectClip?: (clipId: string) => void;
+  onSelectClip?: (clipId: string, e: React.MouseEvent) => void;
   onDeleteClip?: (clipId: string) => void;
+  /** #42: Trim's Film view. Unselected tiles get a full-blue hover border. */
+  trimMode?: boolean;
+  /** #42: this is the selected cut: its stamps move clear of the start handle (or hide when narrow). */
+  trimSelected?: boolean;
 }
 
 /**
@@ -170,6 +269,8 @@ function SortableFilmTile({
   reorderable,
   onSelectClip,
   onDeleteClip,
+  trimMode,
+  trimSelected,
 }: SortableFilmTileProps) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: clip.id,
@@ -201,7 +302,7 @@ function SortableFilmTile({
       data-testid="filmstrip-clip"
       data-stamp-ms={Math.round(stampMs)}
       className={`group relative flex-shrink-0 overflow-hidden border-2 transition-colors outline-none ${
-        isActive ? "border-[#FF8A65]" : "border-[#99B3FF]/25"
+        isActive ? "border-[#FF8A65]" : trimMode ? "border-[#99B3FF]/25 hover:border-[#99B3FF]" : "border-[#99B3FF]/25"
       } ${onSelectClip ? "cursor-pointer" : ""} ${reorderable ? "cursor-grab active:cursor-grabbing" : ""}`}
       style={style}
       {...attributes}
@@ -210,7 +311,7 @@ function SortableFilmTile({
       onKeyDown={onDeleteClip ? handleKeyDown : undefined}
       onClick={
         onSelectClip
-          ? (e) => { e.stopPropagation(); onSelectClip(clip.id); }
+          ? (e) => { e.stopPropagation(); onSelectClip(clip.id, e); }
           : undefined
       }
     >
@@ -238,14 +339,26 @@ function SortableFilmTile({
           </svg>
         </div>
       )}
-      {/* Sequence number badge */}
-      <div className="absolute top-0.5 left-0.5 min-w-[16px] h-4 px-0.5 rounded bg-[#99B3FF] flex items-center justify-center z-10 pointer-events-none">
-        <span className="text-[9px] text-[#0a0a0a] font-bold leading-none">{index + 1}</span>
-      </div>
-      {/* Duration label */}
-      <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 to-transparent pt-3 px-1 pb-0.5 pointer-events-none">
-        <span className="text-[10px] text-white font-mono drop-shadow-sm">{fmtStampMs(stampMs)}</span>
-      </div>
+      {/* #42: the selected cut's start handle covers the left edge: stamps shift right of it, or
+          hide when the tile is too narrow to leave room for them. */}
+      {!(trimSelected && width < NARROW_SELECTED_PX) && (
+        <>
+          {/* Sequence number badge */}
+          <div
+            className="absolute top-0.5 min-w-[16px] h-4 px-0.5 rounded bg-[#99B3FF] flex items-center justify-center z-10 pointer-events-none"
+            style={{ left: trimSelected ? 14 : 2 }}
+          >
+            <span className="text-[9px] text-[#0a0a0a] font-bold leading-none">{index + 1}</span>
+          </div>
+          {/* Duration label */}
+          <div
+            className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 to-transparent pt-3 px-1 pb-0.5 pointer-events-none"
+            style={trimSelected ? { paddingLeft: 14 } : undefined}
+          >
+            <span className="text-[10px] text-white font-mono drop-shadow-sm">{fmtStampMs(stampMs)}</span>
+          </div>
+        </>
+      )}
       {/* State badge icons — bottom-right */}
       <div className="absolute bottom-1 right-1 flex gap-0.5 z-10 pointer-events-none">
         {clip.zoom_mode != null && (
@@ -369,6 +482,7 @@ export function StickyFilmStrip({
   onDropCut,
   onDropCard,
   onRepositionCard,
+  trim,
 }: StickyFilmStripProps) {
   const [pxPerMs, setPxPerMs] = useState<number>(DEFAULT_PX_PER_MS);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
@@ -402,6 +516,25 @@ export function StickyFilmStrip({
   const didDragRef = useRef(false); // distinguishes pan from click
   const isAutoFitRef = useRef(true);              // imperative: breaks on manual zoom
   const [isAutoFit, setIsAutoFit] = useState(true); // reactive: drives button visibility
+
+  // #42: trim handles. The latest props/scale for listeners that outlive a render, the drag in
+  // progress (ref for the handlers, state for drawing it), and the zoom tween.
+  const trimRef = useRef(trim);
+  trimRef.current = trim;
+  const pxPerMsRef = useRef(pxPerMs);
+  pxPerMsRef.current = pxPerMs;
+  const edgeRef = useRef<EdgeDragState | null>(null);
+  const [edgeDrag, setEdgeDrag] = useState<EdgeDragView | null>(null);
+  const [reordering, setReordering] = useState(false); // a dnd-kit reorder is in flight: no handles
+  const [, setScrollTick] = useState(0);               // re-draw the Undo pill / drag label on scroll
+  const tweenRef = useRef<{ raf: number; timer: number } | null>(null);
+  const prevSelKeyRef = useRef("");
+  const computeFitRef = useRef<() => number | null>(() => null);
+
+  function setAutoFit(v: boolean) {
+    isAutoFitRef.current = v;
+    setIsAutoFit(v);
+  }
 
   // Reorder drag: distance:5 matches the proven activation in ClipNavStrip + ClipList.
   // A no-move click never crosses 5px, so click-to-select still works.
@@ -489,8 +622,27 @@ export function StickyFilmStrip({
   // Per-clip widths (the clip subset of segWidths) for the clip-tile render loop.
   const clipWidths = inFilm.map((_, i) => segWidths[clipSegIndex[i]]);
 
+  // The blank scroll space after the last clip is left out while auto-fit is on: a film that
+  // fits must not overflow the strip (#42).
   const totalTrackPx = segWidths.reduce((s, w) => s + w + GAP_PX, 0)
-    + Math.round(TRAIL_PAD_MS * pxPerMs);
+    + (isAutoFit ? 0 : Math.round(TRAIL_PAD_MS * pxPerMs));
+
+  // The px-per-ms at which every segment (at least the minimum tile width, plus the gap after it)
+  // fits the strip, minus the clip row's 2px border on each side and the last end handle's overhang. Null while the strip has no width.
+  function computeFitScale(): number | null {
+    const el = trackRef.current;
+    if (!el || renderMsArr.length === 0) return null;
+    const w = el.clientWidth;
+    if (w <= 0) return null;
+    return fitPxPerMs(renderMsArr, w - 2 * BORDER_PX - HANDLE_OVERHANG, GAP_PX, MIN_CLIP_WIDTH, MIN_PX_PER_MS, MAX_PX_PER_MS);
+  }
+  computeFitRef.current = computeFitScale;
+
+  /** The strip has something off screen. Not the same as "auto-fit is off": a film of many cuts overflows at any scale. */
+  function stripOverflows(): boolean {
+    const el = trackRef.current;
+    return !!el && el.scrollWidth > el.clientWidth + 1;
+  }
 
   // Cumulative pixel offsets per segment (for ruler/playhead alignment)
   const segOffsets: number[] = [];
@@ -546,28 +698,47 @@ export function StickyFilmStrip({
   const minorTicks: { ms: number; x: number }[] = [];
   const labelTicks: { ms: number; x: number }[] = [];
   if (totalMs > 0) {
-    for (let ms = 0; ms <= totalMs + minorTickMs; ms += minorTickMs) {
+    // Ticks past the end belong in the blank space after the last clip. A fitted film has none (#42):
+    // there they would all pile up on the film's last pixel, over its end label.
+    const tail = isAutoFit ? 0 : 1;
+    for (let ms = 0; ms <= totalMs + minorTickMs * tail; ms += minorTickMs) {
       minorTicks.push({ ms, x: filmTimeToPx(ms) });
     }
-    for (let ms = 0; ms <= totalMs + labelIntervalMs; ms += labelIntervalMs) {
+    for (let ms = 0; ms <= totalMs + labelIntervalMs * tail; ms += labelIntervalMs) {
       labelTicks.push({ ms, x: filmTimeToPx(ms) });
     }
   }
 
-  // Auto-fit scale on first render using ResizeObserver
+  // Auto-fit on first render, and again whenever the strip is resized while auto-fit is on (#42:
+  // always through fitPxPerMs, so a film that fits never overflows by a rounding pixel).
+  const hasFilm = totalMs > 0;
   useEffect(() => {
-    if (!trackRef.current || hasInitialized.current || totalMs === 0) return;
+    const el = trackRef.current;
+    if (!el || !hasFilm) return;
     const ro = new ResizeObserver(([entry]) => {
-      if (hasInitialized.current) return;
-      const w = entry.contentRect.width;
-      if (w <= 0) return;
-      const fit = w / totalMs;
-      setPxPerMs(Math.max(MIN_PX_PER_MS, Math.min(MAX_PX_PER_MS, fit)));
-      hasInitialized.current = true;
+      if (entry.contentRect.width <= 0) return;
+      const f = computeFitRef.current();
+      if (f == null) return;
+      if (!hasInitialized.current) {
+        setPxPerMs(f);
+        hasInitialized.current = true;
+      } else if (isAutoFitRef.current) {
+        setPxPerMs((prev) => (Math.abs(prev - f) < 1e-9 ? prev : f));
+      }
     });
-    ro.observe(trackRef.current);
+    ro.observe(el);
     return () => ro.disconnect();
-  }, [totalMs]);
+  }, [hasFilm]);
+
+  // #42: while auto-fit is on, a change that makes the film too long for the strip (a cut made longer)
+  // re-fits at once, before paint. A shorter film keeps its scale, so a trim only closes up the gap and
+  // the other cuts do not change size under the owner's hand.
+  const fitKey = renderMsArr.map((m) => Math.round(m)).join(",");
+  useLayoutEffect(() => {
+    if (!hasInitialized.current || !isAutoFitRef.current) return;
+    const f = computeFitRef.current();
+    if (f != null) setPxPerMs((prev) => (f < prev - 1e-9 ? f : prev));
+  }, [fitKey]);
 
   // Auto-fit or scroll-to-end when the film clip count changes
   useEffect(() => {
@@ -577,9 +748,9 @@ export function StickyFilmStrip({
       if (cur > prevFilmLengthRef.current) {
         // Clip added — auto-fit or scroll to end
         if (isAutoFitRef.current && totalMs > 0) {
-          const containerWidth = el.getBoundingClientRect().width;
-          if (containerWidth > 0) {
-            setPxPerMs(Math.max(MIN_PX_PER_MS, Math.min(MAX_PX_PER_MS, containerWidth / totalMs)));
+          const f = computeFitScale();
+          if (f != null) {
+            setPxPerMs(f);
             el.scrollLeft = 0;
           }
         } else {
@@ -587,9 +758,9 @@ export function StickyFilmStrip({
         }
       } else if (cur < prevFilmLengthRef.current && isAutoFitRef.current && totalMs > 0) {
         // Clip deleted — re-fit remaining tiles to fill the container
-        const containerWidth = el.getBoundingClientRect().width;
-        if (containerWidth > 0) {
-          setPxPerMs(Math.max(MIN_PX_PER_MS, Math.min(MAX_PX_PER_MS, containerWidth / totalMs)));
+        const f = computeFitScale();
+        if (f != null) {
+          setPxPerMs(f);
           el.scrollLeft = 0;
         }
       } else if (
@@ -603,9 +774,8 @@ export function StickyFilmStrip({
         // scrolls the new card into view (an ADD). MIN_PX_PER_MS / MIN_CLIP_WIDTH clamping
         // means the whole film often can't fit, so "bring the card into view" is the goal.
         // This branch can't self-retrigger: pxPerMs is not in this effect's dep array.
-        const containerWidth = el.getBoundingClientRect().width;
-        if (containerWidth > 0) {
-          const next = Math.max(MIN_PX_PER_MS, Math.min(MAX_PX_PER_MS, containerWidth / totalMs));
+        const next = computeFitScale();
+        if (next != null) {
           setPxPerMs((prev) => (Math.abs(prev - next) < 1e-6 ? prev : next)); // no-op guard
         }
         if (cardCount > prevCardCountRef.current) {
@@ -698,15 +868,29 @@ export function StickyFilmStrip({
     const el = trackRef.current;
     if (!el) return;
     function onWheel(e: WheelEvent) {
-      if (!e.ctrlKey) return;
+      if (edgeRef.current) { // no scrolling or rescaling under a handle drag: the saved edge must be the one shown
+        e.preventDefault();
+        return;
+      }
+      if (!e.ctrlKey) {
+        // #42: a plain wheel over the strip scrolls it sideways when it overflows.
+        if (el!.scrollWidth > el!.clientWidth && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
+          e.preventDefault();
+          el!.scrollLeft += e.deltaY;
+        }
+        return;
+      }
       e.preventDefault();
+      stopTween();
       isAutoFitRef.current = false;
       setIsAutoFit(false);
       const ratio = e.deltaY < 0 ? 1.12 : 1 / 1.12;
       const rect = el!.getBoundingClientRect();
       const cursorX = e.clientX - rect.left + el!.scrollLeft;
+      // A long film's whole-film scale can be below the usual minimum: zooming out stops there.
+      const minScale = Math.min(MIN_PX_PER_MS, computeFitRef.current() ?? MIN_PX_PER_MS);
       setPxPerMs((prev) => {
-        const next = Math.max(MIN_PX_PER_MS, Math.min(MAX_PX_PER_MS, prev * ratio));
+        const next = Math.max(minScale, Math.min(MAX_PX_PER_MS, prev * ratio));
         requestAnimationFrame(() => {
           if (el) el.scrollLeft = cursorX * (next / prev) - (e.clientX - rect.left);
         });
@@ -755,20 +939,32 @@ export function StickyFilmStrip({
   function handleFitView() {
     const el = trackRef.current;
     if (!el || totalMs <= 0) return;
-    const containerWidth = el.getBoundingClientRect().width;
-    if (containerWidth > 0) {
-      setPxPerMs(Math.max(MIN_PX_PER_MS, Math.min(MAX_PX_PER_MS, containerWidth / totalMs)));
-      isAutoFitRef.current = true;
-      setIsAutoFit(true);
+    stopTween();
+    const f = computeFitScale();
+    if (f != null) {
+      setPxPerMs(f);
+      setAutoFit(true);
       el.scrollLeft = 0;
     }
   }
 
   function handleClick(e: React.MouseEvent<HTMLDivElement>) {
-    if (!onSeek || didDragRef.current) return;
+    if (didDragRef.current) return;
     const el = trackRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
+    // #42 (Trim's Film view): a click on empty strip space below the ruler deselects the cut.
+    // The ruler row still seeks; so does a click on a card tile (it is not empty space).
+    const t = trimRef.current;
+    if (
+      t?.onDeselect &&
+      e.clientY - rect.top >= ROW_TOP &&
+      !(e.target as HTMLElement).closest('[data-testid^="filmstrip-card-"]')
+    ) {
+      t.onDeselect();
+      return;
+    }
+    if (!onSeek) return;
     const px = e.clientX - rect.left + el.scrollLeft;
     onSeek(pxToFilmMs(px));
   }
@@ -779,6 +975,8 @@ export function StickyFilmStrip({
   // can't get stuck). Pan (handleMouseDown/onMove) and Ctrl+wheel zoom deliberately do NOT
   // set the flag, so they correctly re-capture the anchor as genuine user scrolls.
   function handleTrackScroll() {
+    // #42: the Undo pill and a drag label stay inside the visible strip: redraw them as it scrolls.
+    if (trimRef.current && (trimRef.current.undo || edgeRef.current)) setScrollTick((n) => n + 1);
     if (programmaticScrollRef.current) {
       programmaticScrollRef.current = false;
       return;
@@ -899,6 +1097,263 @@ export function StickyFilmStrip({
     onDropCard!(idx < inFilm.length ? inFilm[idx].id : null);
   }
 
+  // ── #42: zoom tween, select-zoom, edge drag ───────────────────────────────────────────────
+  function stopTween() {
+    const t = tweenRef.current;
+    if (!t) return;
+    tweenRef.current = null;
+    cancelAnimationFrame(t.raf);
+    clearTimeout(t.timer);
+  }
+
+  /** Scroll so the range [left, right] (track px) is in view with a margin; a range too wide starts at its left. */
+  function revealRange(left: number, right: number) {
+    const el = trackRef.current;
+    if (!el) return;
+    const vw = el.clientWidth;
+    let target = el.scrollLeft;
+    if (right - left > vw - 2 * EDGE_MARGIN) target = left - EDGE_MARGIN;
+    else if (left - target < EDGE_MARGIN) target = left - EDGE_MARGIN;
+    else if (right - target > vw - EDGE_MARGIN) target = right - vw + EDGE_MARGIN;
+    target = Math.max(0, target);
+    if (Math.round(target) !== Math.round(el.scrollLeft)) el.scrollLeft = target;
+  }
+
+  /**
+   * ~250 ms ease-out change of the scale to `s1`, keeping the point under `ax` (px from the strip's
+   * left edge) over the same part of segment `seg`, and both of its edges 30 px inside the view.
+   * rAF drives it, with a timer that lands on the final state if frames are throttled.
+   */
+  function startTween(seg: number, s0: number, s1: number, ax: number) {
+    const el = trackRef.current;
+    if (!el) return;
+    stopTween();
+    const ms = renderMsArr;
+    const widthAtS = (sc: number) => Math.max(MIN_CLIP_WIDTH, Math.round(ms[seg] * sc));
+    const leftAtS = (sc: number) => {
+      let x = BORDER_PX;
+      for (let i = 0; i < seg; i++) x += Math.max(MIN_CLIP_WIDTH, Math.round(ms[i] * sc)) + GAP_PX;
+      return x;
+    };
+    const vw = el.clientWidth;
+    const x0 = leftAtS(s0);
+    const w0 = widthAtS(s0);
+    const fr = clamp((ax + el.scrollLeft - x0) / Math.max(1, w0), 0, 1);
+    const w1 = widthAtS(s1);
+    const L0 = x0 - el.scrollLeft;
+    const L1 = clamp(ax - fr * w1, EDGE_MARGIN, Math.max(EDGE_MARGIN, vw - EDGE_MARGIN - w1));
+    setAutoFit(false);
+    const tw = { raf: 0, timer: 0 };
+    tweenRef.current = tw;
+    const apply = (k: number) => {
+      const e = 1 - Math.pow(1 - k, 3);
+      const sc = k >= 1 ? s1 : s0 * Math.pow(s1 / s0, e);
+      pxPerMsRef.current = sc;
+      flushSync(() => setPxPerMs(sc));
+      el.scrollLeft = leftAtS(sc) - (L0 + (L1 - L0) * e);
+    };
+    const t0 = performance.now();
+    const step = (now: number) => {
+      if (tweenRef.current !== tw) return;
+      const k = Math.min(1, (now - t0) / TWEEN_MS);
+      apply(k);
+      if (k < 1) tw.raf = requestAnimationFrame(step);
+      else { clearTimeout(tw.timer); tweenRef.current = null; }
+    };
+    tw.raf = requestAnimationFrame(step);
+    tw.timer = window.setTimeout(() => {
+      if (tweenRef.current !== tw) return;
+      cancelAnimationFrame(tw.raf);
+      apply(1);
+      tweenRef.current = null;
+    }, TWEEN_MS + 60);
+  }
+
+  /** A tile click in Trim's Film view: select (the parent), then zoom the strip if the cut needs it. */
+  function handleTileSelect(clipId: string, e: React.MouseEvent) {
+    onSelectClip?.(clipId);
+    const el = trackRef.current;
+    if (!trimRef.current || !el) return;
+    const idx = inFilm.findIndex((c) => c.id === clipId);
+    if (idx < 0) return;
+    const seg = clipSegIndex[idx];
+    const cur = pxPerMsRef.current;
+    const s = selectZoom(renderMsArr[seg], cur, el.clientWidth, MIN_CLIP_WIDTH);
+    const target = s == null ? null : Math.min(MAX_PX_PER_MS, s);
+    const tileLeft = BORDER_PX + segOffsets[seg];
+    // A click made from the keyboard has no pointer position: use the tile's centre.
+    const hasPoint = !(e.clientX === 0 && e.clientY === 0);
+    const ax = hasPoint ? e.clientX - el.getBoundingClientRect().left : tileLeft - el.scrollLeft + segWidths[seg] / 2;
+    if (target != null && Math.abs(target - cur) > 1e-9) startTween(seg, cur, target, ax);
+    else if (stripOverflows()) revealRange(tileLeft, tileLeft + segWidths[seg]);
+  }
+
+  /** Move the dragged edge to where the pointer is now (also after an auto-scroll tick). */
+  function applyEdgeDrag(st: EdgeDragState) {
+    const el = trackRef.current;
+    if (!el) return;
+    const deltaMs = (st.clientX + el.scrollLeft - st.startX) / st.k;
+    const r = dragEdge(st.side, deltaMs, st.baseIn, st.baseOut, st.duration);
+    const v = st.side === "in" ? r.inMs : r.outMs;
+    if (v !== st.lastMs) {
+      st.lastMs = v;
+      trimRef.current?.onChange(st.side, v);
+    }
+    setEdgeDrag({ cutId: st.cutId, side: st.side, baseIn: st.baseIn, baseOut: st.baseOut, newIn: r.inMs, newOut: r.outMs, k: st.k, limit: r.limit });
+  }
+
+  /** The one end of an edge drag (release, Escape, lost pointer, unmount). Idempotent. */
+  function endEdgeDrag(kind: "commit" | "cancel") {
+    const st = edgeRef.current;
+    if (!st) return;
+    edgeRef.current = null;
+    st.cleanup();
+    if (kind === "cancel" && st.escaped && !st.upSeen) {
+      // Escape with the button still held: its release, and the click after it, must do nothing.
+      const arm = () => { window.removeEventListener("pointerdown", drop, true); armClickSwallow(); };
+      const drop = () => { window.removeEventListener("pointerup", arm, true); };
+      window.addEventListener("pointerup", arm, { capture: true, once: true });
+      window.addEventListener("pointerdown", drop, { capture: true, once: true });
+    } else {
+      armClickSwallow();
+    }
+    setEdgeDrag(null);
+    const t = trimRef.current;
+    if (kind === "commit") t?.onCommit();
+    else t?.onCancel();
+  }
+
+  function onHandlePointerDown(e: React.PointerEvent<HTMLDivElement>, side: "in" | "out") {
+    if (!e.isPrimary || e.button !== 0 || edgeRef.current) return;
+    const t = trimRef.current;
+    const el = trackRef.current;
+    if (!t || !t.cutId || !el) return;
+    const clip = inFilm.find((c) => c.id === t.cutId);
+    if (!clip) return;
+    e.preventDefault();
+    e.stopPropagation();
+    stopTween();
+    const handleEl = e.currentTarget;
+    try { handleEl.setPointerCapture(e.pointerId); } catch { /* the drag still works through the window listeners */ }
+    const st: EdgeDragState = {
+      cutId: t.cutId, side, pointerId: e.pointerId,
+      startX: e.clientX + el.scrollLeft, clientX: e.clientX, k: pxPerMsRef.current,
+      baseIn: t.inMs, baseOut: t.outMs, duration: clip.duration_ms,
+      lastMs: side === "in" ? t.inMs : t.outMs, upSeen: false, escaped: false, cleanup: () => {},
+    };
+    const onMove = (ev: PointerEvent) => {
+      if (ev.pointerId !== st.pointerId || edgeRef.current !== st) return;
+      if (!(ev.buttons & 1)) {
+        // The button came up where we could not see it (outside the window, after a lost capture).
+        st.upSeen = true;
+        endEdgeDrag("cancel");
+        return;
+      }
+      st.clientX = ev.clientX;
+      applyEdgeDrag(st);
+    };
+    const onUp = (ev: PointerEvent) => {
+      if (ev.pointerId !== st.pointerId || edgeRef.current !== st) return;
+      st.upSeen = true;
+      st.clientX = ev.clientX;
+      applyEdgeDrag(st);
+      endEdgeDrag("commit");
+    };
+    const onPointerCancel = (ev: PointerEvent) => {
+      if (ev.pointerId !== st.pointerId) return;
+      st.upSeen = true; // no release is coming: nothing to swallow later
+      endEdgeDrag("cancel");
+    };
+    // lostpointercapture also follows a normal release. With the button still down the drag goes on:
+    // take the capture back, or carry on through the window listeners. Never throw the drag away here.
+    const onLost = () => {
+      if (st.upSeen || edgeRef.current !== st) return;
+      try { handleEl.setPointerCapture(st.pointerId); } catch { /* the window listeners carry on */ }
+    };
+    // Capture phase, like TrimBar's Escape: nothing else may see this Escape while a drag is live.
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape") return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+      st.escaped = true;
+      endEdgeDrag("cancel");
+    };
+    const unlockCursor = lockResizeCursor();
+    const canScroll = stripOverflows(); // as it was at the press: what the drag itself draws must not count
+    const timer = window.setInterval(() => {
+      if (!canScroll || edgeRef.current !== st) return;
+      const r = el.getBoundingClientRect();
+      const before = el.scrollLeft;
+      if (st.clientX > r.right - AUTOSCROLL_EDGE) el.scrollLeft += AUTOSCROLL_STEP;
+      else if (st.clientX < r.left + AUTOSCROLL_EDGE) el.scrollLeft -= AUTOSCROLL_STEP;
+      if (el.scrollLeft !== before) applyEdgeDrag(st);
+    }, 16);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onPointerCancel);
+    window.addEventListener("keydown", onKey, true);
+    handleEl.addEventListener("lostpointercapture", onLost);
+    st.cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+      window.removeEventListener("keydown", onKey, true);
+      handleEl.removeEventListener("lostpointercapture", onLost);
+      window.clearInterval(timer);
+      unlockCursor();
+      try { if (handleEl.hasPointerCapture(st.pointerId)) handleEl.releasePointerCapture(st.pointerId); } catch { /* already gone */ }
+    };
+    edgeRef.current = st;
+    setEdgeDrag({ cutId: st.cutId, side, baseIn: st.baseIn, baseOut: st.baseOut, newIn: st.baseIn, newOut: st.baseOut, k: st.k, limit: null });
+  }
+
+  // Leaving the screen, or the selection moving to another cut (or away), ends a drag in progress.
+  useEffect(() => () => {
+    endEdgeDrag("cancel");
+    stopTween();
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    const st = edgeRef.current;
+    if (st && (!trim || trim.cutId !== st.cutId)) endEdgeDrag("cancel");
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [trim?.cutId, !!trim]);
+
+  // After a trim, its undo (which can select a cut that is off screen) or a failed save, while part of
+  // the strip is off screen: keep the cut, and so both handles, in view.
+  const selClip = trim?.cutId ? inFilm.find((c) => c.id === trim.cutId) : undefined;
+  const selIdx = selClip ? inFilm.indexOf(selClip) : -1;
+  const selSeg = selIdx >= 0 ? clipSegIndex[selIdx] : -1;
+  const selKey = selClip ? `${selClip.id}|${selClip.in_ms ?? ""}|${selClip.out_ms ?? ""}` : "";
+  useLayoutEffect(() => {
+    const prev = prevSelKeyRef.current;
+    prevSelKeyRef.current = selKey;
+    if (!selKey || selKey === prev || selSeg < 0) return;
+    if (tweenRef.current || !stripOverflows()) return;
+    if (isAutoFitRef.current) {
+      const f = computeFitRef.current();
+      if (f != null && f < pxPerMsRef.current - 1e-9) return; // a re-fit is about to bring everything in
+    }
+    const left = BORDER_PX + segOffsets[selSeg];
+    const vw = trackRef.current?.clientWidth ?? 0;
+    if (vw > 0 && segWidths[selSeg] > vw - 2 * EDGE_MARGIN) {
+      // Made longer than the view: zoom out until both handles can be reached again.
+      startTween(selSeg, pxPerMsRef.current, (0.6 * vw) / renderMsArr[selSeg], vw / 2);
+      return;
+    }
+    revealRange(left, left + segWidths[selSeg]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selKey]);
+
+  // Escape during a reorder only cancels the reorder: mark it handled (dnd-kit still sees it), so the
+  // screen does not also deselect the cut.
+  useEffect(() => {
+    if (!reordering) return;
+    const onKey = (ev: KeyboardEvent) => { if (ev.key === "Escape") ev.preventDefault(); };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [reordering]);
+
   function handleDragEnd(e: DragEndEvent) {
     const { active, over } = e;
     if (!over || active.id === over.id) return;
@@ -910,10 +1365,13 @@ export function StickyFilmStrip({
   }
 
   const reorderable = !!onReorder;
+  const handleTileSelectOrNone = onSelectClip ? handleTileSelect : undefined;
 
   return (
     <div
       data-testid="sticky-filmstrip"
+      data-px-per-ms={pxPerMs.toFixed(6)}
+      data-auto-fit={isAutoFit ? "1" : "0"}
       className="relative flex-shrink-0 bg-[#0a0a0a]"
       style={{ height: 100 }}
     >
@@ -923,6 +1381,7 @@ export function StickyFilmStrip({
         className="h-full overflow-x-auto overflow-y-hidden select-none [&::-webkit-scrollbar]:hidden"
         style={{ scrollbarWidth: "none" }}
         onMouseDown={handleMouseDown}
+        onPointerDownCapture={() => stopTween()}
         onClick={handleClick}
         onScroll={handleTrackScroll}
         onDragOver={onDragOverClipRow}
@@ -944,7 +1403,8 @@ export function StickyFilmStrip({
                   left: tick.x,
                   // The ms=0 label sits at the track's left edge — centering it would clip
                   // its left half ("0:00" -> "00") against the scroll container's edge.
-                  transform: tick.ms === 0 ? undefined : "translateX(-50%)",
+                  // A label on the fitted film's last pixel is right-aligned, so it is not cut in half.
+                  transform: tick.ms === 0 ? undefined : tick.x > totalTrackPx - 16 ? "translateX(-100%)" : "translateX(-50%)",
                 }}
                 className="text-[10px] font-mono text-white whitespace-nowrap leading-none"
               >
@@ -971,7 +1431,7 @@ export function StickyFilmStrip({
           </div>
 
           {/* Playhead — absolute over both ruler and clip rows */}
-          {playheadMs !== undefined && (
+          {playheadMs !== undefined && !edgeDrag && (
             <div
               aria-hidden
               data-testid="filmstrip-playhead"
@@ -1062,7 +1522,13 @@ export function StickyFilmStrip({
                     SortableContext is a context provider, not a DOM-structure requirement —
                     each SortableFilmTile measures its own rect via useSortable, so a static
                     sibling between two sortable items doesn't affect drag-to-reorder. */}
-                <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
+                <DndContext
+                  sensors={sensors}
+                  collisionDetection={closestCenter}
+                  onDragStart={() => setReordering(true)}
+                  onDragEnd={(ev) => { setReordering(false); handleDragEnd(ev); }}
+                  onDragCancel={() => setReordering(false)}
+                >
                   <SortableContext items={inFilm.map((c) => c.id)} strategy={horizontalListSortingStrategy}>
                     {inFilm.map((clip, idx) => {
                       // #184: a run of >=0 cards renders immediately before this clip.
@@ -1092,8 +1558,10 @@ export function StickyFilmStrip({
                             stampMs={renderMsArr[clipSegIndex[idx]]}
                             isActive={clip.id === activeId}
                             reorderable={reorderable}
-                            onSelectClip={onSelectClip}
+                            onSelectClip={handleTileSelectOrNone}
                             onDeleteClip={onDeleteClip}
+                            trimMode={!!trim}
+                            trimSelected={!!trim && trim.cutId === clip.id}
                           />
                         </Fragment>
                       );
@@ -1117,21 +1585,149 @@ export function StickyFilmStrip({
               </>
             )}
           </div>
+
+          {/* #42: trim handles, removed/added footage, the seconds label and the Undo pill: an
+              overlay layer over the clip row, never inside the sortable tiles, so the tiles and
+              their neighbours never move during a drag. */}
+          {trim && trim.cutId && selSeg >= 0 && !reordering && (() => {
+            const tileLeft = BORDER_PX + segOffsets[selSeg];
+            const tileW = segWidths[selSeg];
+            const ed = edgeDrag && edgeDrag.cutId === trim.cutId ? edgeDrag : null;
+            const maxShift = Math.max(0, tileW - HANDLE_BAR_W);
+            const inShift = ed && ed.side === "in" ? Math.min((ed.newIn - ed.baseIn) * ed.k, maxShift) : 0;
+            const outShift = ed && ed.side === "out" ? Math.max((ed.newOut - ed.baseOut) * ed.k, -maxShift) : 0;
+            const inX = tileLeft + inShift;
+            const outX = tileLeft + tileW + outShift;
+            const handle = (side: "in" | "out") => {
+              const active = !!ed && ed.side === side;
+              const x = side === "in" ? inX - HANDLE_OVERHANG : outX - HANDLE_HIT_W + HANDLE_OVERHANG;
+              return (
+                <div
+                  key={side}
+                  data-testid={`strip-handle-${side}`}
+                  aria-label={side === "in" ? "Trim start of cut" : "Trim end of cut"}
+                  draggable={false}
+                  className="group"
+                  style={{
+                    position: "absolute", top: ROW_TOP, height: CLIP_HEIGHT, left: x, width: HANDLE_HIT_W,
+                    zIndex: 30, cursor: "ew-resize", touchAction: "none",
+                  }}
+                  onPointerDown={(e) => onHandlePointerDown(e, side)}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div
+                    className={`absolute top-0 bottom-0 pointer-events-none ${active ? "bg-white" : "bg-[#FF8A65] group-hover:bg-white"}`}
+                    style={{
+                      width: HANDLE_BAR_W,
+                      ...(side === "in"
+                        ? { left: 8, borderRadius: "5px 0 0 5px" }
+                        : { right: 8, borderRadius: "0 5px 5px 0" }),
+                    }}
+                  />
+                  <div
+                    className="absolute pointer-events-none"
+                    style={{ top: 20, height: 20, width: 2, background: "#0a0a0a", ...(side === "in" ? { left: 13 } : { right: 13 }) }}
+                  />
+                </div>
+              );
+            };
+            const lenDelta = ed ? (ed.side === "in" ? ed.baseIn - ed.newIn : ed.newOut - ed.baseOut) : 0;
+            const thumb = selClip?.thumbnail_data;
+            const vl = trackRef.current?.scrollLeft ?? 0;
+            const vw = trackRef.current?.clientWidth ?? 0;
+            let label: string | null = null;
+            if (ed && (ed.limit || lenDelta !== 0)) {
+              label = fmtDeltaS(lenDelta)
+                + (ed.limit === "source" ? (ed.side === "in" ? " - start of footage" : " - end of footage") : ed.limit === "shortest" ? " - shortest" : "");
+            }
+            const labelHalf = label ? (label.length * 7 + 16) / 2 : 0;
+            const edgeX = ed ? (ed.side === "in" ? inX : outX) : 0;
+            const pillText = trim.undo ? `${fmtDeltaS(trim.undo.deltaMs)}  Undo` : "";
+            const pillHalf = (pillText.length * 7 + 20) / 2;
+            const pillMin = vl + pillHalf + 2;
+            const pillCentre = clamp(tileLeft + tileW / 2, pillMin, Math.max(pillMin, vl + vw - pillHalf - (isAutoFit ? 2 : 112)));
+            return (
+              <>
+                {inShift > 0 && (
+                  <div
+                    aria-hidden
+                    data-testid="strip-removed"
+                    style={{
+                      position: "absolute", top: ROW_TOP, height: CLIP_HEIGHT, left: tileLeft, width: inShift, zIndex: 11,
+                      pointerEvents: "none", background: REMOVED_BG, outline: "1px dashed rgba(255,255,255,0.35)", outlineOffset: -1,
+                    }}
+                  />
+                )}
+                {outShift < 0 && (
+                  <div
+                    aria-hidden
+                    data-testid="strip-removed"
+                    style={{
+                      position: "absolute", top: ROW_TOP, height: CLIP_HEIGHT, left: outX, width: -outShift, zIndex: 11,
+                      pointerEvents: "none", background: REMOVED_BG, outline: "1px dashed rgba(255,255,255,0.35)", outlineOffset: -1,
+                    }}
+                  />
+                )}
+                {(inShift < 0 || outShift > 0) && (
+                  <div
+                    aria-hidden
+                    data-testid="strip-added"
+                    style={{
+                      position: "absolute", top: ROW_TOP, height: CLIP_HEIGHT, zIndex: 12, pointerEvents: "none",
+                      left: inShift < 0 ? inX : tileLeft + tileW, width: inShift < 0 ? -inShift : outShift,
+                      border: "2px solid #FF8A65", boxSizing: "border-box", background: "#111",
+                      backgroundImage: thumb ? `url('${thumb}')` : undefined,
+                      backgroundSize: "auto 100%", backgroundRepeat: "repeat-x", backgroundPosition: "left center",
+                    }}
+                  />
+                )}
+                {handle("in")}
+                {handle("out")}
+                {label && (
+                  <div
+                    data-testid="strip-delta"
+                    style={{
+                      position: "absolute", top: 2, zIndex: 45, pointerEvents: "none", whiteSpace: "nowrap",
+                      left: clamp(edgeX, vl + labelHalf + 2, Math.max(vl + labelHalf + 2, vl + vw - labelHalf - 2)),
+                      transform: "translateX(-50%)", background: "#FF8A65", color: "#0a0a0a",
+                      fontSize: 12, fontWeight: 600, padding: "2px 8px", borderRadius: 4,
+                    }}
+                  >
+                    {label}
+                  </div>
+                )}
+                {trim.undo && !ed && (
+                  <button
+                    type="button"
+                    data-testid="strip-undo"
+                    title="Undo this trim (available until you close RushCut)"
+                    onClick={(e) => { e.stopPropagation(); trim.undo!.onUndo(); }}
+                    className="flex items-center gap-2 whitespace-nowrap bg-[#0a0a0a] hover:bg-[#2a1a14] border border-[#FF8A65] rounded px-2 text-xs text-[#e5e5e5]"
+                    style={{ position: "absolute", top: 2, zIndex: 28, left: pillCentre, transform: "translateX(-50%)" }}
+                  >
+                    <span>{fmtDeltaS(trim.undo.deltaMs)}</span>
+                    <span className="text-[#FF8A65] font-semibold">Undo</span>
+                  </button>
+                )}
+              </>
+            );
+          })()}
         </div>
       </div>
-      {!isAutoFit && (
+      {!isAutoFit && !edgeDrag && (
         <button
           onClick={handleFitView}
+          data-testid="strip-fit"
           className="absolute flex items-center gap-1.5 z-30 select-none group"
           style={{ top: 4, right: 6 }}
-          title="Reset zoom to fit all clips"
+          title="Reset zoom to fit the whole film"
         >
           <span className="flex items-center gap-1.5 px-2 py-0.5 rounded border border-white/30 bg-[#0a0a0a] text-[#a3a3a3] group-hover:text-[#e5e5e5] group-hover:border-white/55 transition-colors">
             <svg viewBox="0 0 20 8" width="16" height="7" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
               <path d="M7 4H1M1 4l2.5-2M1 4l2.5 2" />
               <path d="M13 4h6M19 4l-2.5-2M19 4l-2.5 2" />
             </svg>
-            <span className="text-xs">fit view</span>
+            <span className="text-xs">Fit whole film</span>
           </span>
         </button>
       )}

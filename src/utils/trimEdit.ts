@@ -1,28 +1,26 @@
 // #42: trimming a cut from Trim's Film view. Two small pieces kept out of Trimmer.tsx so they
-// can be unit-tested: where the player parks after a trim, and the one-step "Undo trim".
+// can be unit-tested: where the player rests after a trim, and the one-step "Undo trim".
 import type { Sequence } from "./sequenceClock";
 
-/** How far before a changed join the player parks, so one press of Play shows the join. */
-export const TRIM_PARK_LEAD_MS = 2000;
+/** One frame (about 34 ms at 30 fps): the end resting place is the cut's last frame, not the next cut's first. */
+export const TRIM_REST_FRAME_MS = 34;
 
 export type TrimSide = "in" | "out";
 
 /**
- * Film time to park at after clip `clipIndex` had its start ("in") or end ("out") changed.
- * Start change: just before the join INTO the cut, never earlier than the previous element's
- * start (the first element of the film therefore parks at 0 and plays from its own start).
- * End change: just before the join OUT of the cut, never earlier than the cut's own start
- * (the last cut therefore plays its own end). Returns 0 if the clip is not in the sequence.
+ * Film time where the player rests after clip `clipIndex` had its start ("in") or end ("out")
+ * changed, so it stays where the handle was let go.
+ * Start change: the cut's own first frame (its filmStartMs).
+ * End change: the cut's last frame, one frame before the end of its span on the strip, never
+ * before the cut's own start. With a crossfade the span already ends where the fade into the next
+ * cut begins, so that is where it rests (still inside the trimmed cut).
+ * Returns 0 if the clip is not in the sequence.
  */
-export function trimParkMs(seq: Sequence, clipIndex: number, side: TrimSide, leadMs = TRIM_PARK_LEAD_MS): number {
+export function trimParkMs(seq: Sequence, clipIndex: number, side: TrimSide): number {
   const item = seq.items.find((it) => it.kind === "clip" && it.index === clipIndex);
   if (!item) return 0;
-  if (side === "in") {
-    const prev = item.segIndex > 0 ? seq.items[item.segIndex - 1] : undefined;
-    const floor = prev ? prev.filmStartMs : 0;
-    return Math.max(floor, item.filmStartMs - leadMs);
-  }
-  return Math.max(item.filmStartMs, item.filmEndMs - leadMs);
+  if (side === "in") return item.filmStartMs;
+  return Math.max(item.filmStartMs, item.filmEndMs - TRIM_REST_FRAME_MS);
 }
 
 /** The previous start and end of the last trimmed cut (`null` = the stored value meaning "none"). */

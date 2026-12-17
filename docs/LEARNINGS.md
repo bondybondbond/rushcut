@@ -222,6 +222,14 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 
 ---
 
+## E2E — real pointer drags through msedgedriver: three quirks (#42)
+
+**Problem:** handle drags on the film strip failed in ways the app did not cause: (1) one `move` command with a long `duration` arrives as a single pointermove; (2) `releaseActions()` lets go at the point of the press, which puts a dragged handle back; (3) a `move` sent in a second `perform` while the button is held drops pointer capture (the app rightly treats that as a cancel).
+**Solution:** split a drag into about 10 `move` commands in one chain; to act mid-drag, `perform(true)` the press and moves, then send only `up()` on the same named pointer (`{ id: "hand" }`), with no further move. Real pointer actions also drive the dnd-kit tile reorder now (`trim-film` "dragging the middle of a tile"). Helpers: `dragEdge` in `e2e/trim-film.spec.ts`.
+**Context:** any WDIO test that drags. Also: the QA window's strip is only about 880 px wide; a test that needs a wider strip sets the window size itself and restores it.
+
+---
+
 ## E2E — reproduce a "pressed while loading" race on demand by slowing the load inside the page (#315)
 
 **Problem:** a preview bug seen once in a full run (Play pressed while the first clip loaded) would not reproduce: real loads finish in ~50 ms, far shorter than a WebDriver click round-trip.

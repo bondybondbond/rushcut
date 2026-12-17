@@ -69,14 +69,15 @@ export default function Trimmer() {
   const [filmTrim, setFilmTrim] = useState<{ cutId: string; inMs: number; outMs: number } | null>(null);
   const [trimUndo, setTrimUndo] = useState<TrimUndo | null>(() => trimUndoStore.get(projectId ?? ""));
   const trimDragRef = useRef<TrimSide | null>(null);          // which handle is being dragged
+  const [trimDragSide, setTrimDragSide] = useState<TrimSide | null>(null); // the same, for the player tag
   const trimDragValRef = useRef<{ cutId: string; inMs: number; outMs: number } | null>(null); // newest dragged points
   const removedOnScreenRef = useRef<number | null>(null);     // film index of the cut on screen, just removed
   const selectedIdRef = useRef<string | null>(null);          // Clip view's clip, current across awaits
-  const filmTrimOpenRef = useRef(false);                      // the trim bar is open on a cut
+  const filmTrimOpenRef = useRef(false);                      // a cut is selected for trimming (its handles show)
   filmTrimOpenRef.current = filmTrim !== null;
   const trimPreDragFilmMsRef = useRef(0);                      // where the player was when the drag began
   const trimSeekRef = useRef<{ want: number | null; busy: boolean }>({ want: null, busy: false });
-  const trimParkRef = useRef<{ cutId: string; side: TrimSide } | null>(null); // park after the next clips change
+  const trimParkRef = useRef<{ cutId: string; side: TrimSide } | null>(null); // rest on the changed edge after the next clips change
   const trimSavingRef = useRef(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [volume, setVolume] = useState(0.8);
@@ -880,7 +881,7 @@ export default function Trimmer() {
     isPlayingRef.current = false;
   }
 
-  /** Film-view click on a cut: pause, move the player to the cut's start, open its trim bar. */
+  /** Film-view click on a cut: pause, move the player to the cut's start, select it (its handles show on the strip). */
   function selectFilmCut(clipId: string) {
     const idx = inFilmRef.current.findIndex((c) => c.id === clipId);
     setFilmActiveId(clipId);
@@ -892,6 +893,7 @@ export default function Trimmer() {
     seekFilmTo(item ? item.filmStartMs : 0, false, true);
   }
 
+  /** Deselect the cut (click on empty strip space, or Escape with no drag). */
   function closeFilmTrim() {
     if (trimDragRef.current) return;
     setFilmTrim(null);
@@ -929,6 +931,7 @@ export default function Trimmer() {
     if (!filmTrim || trimSavingRef.current) return;
     if (!trimDragRef.current) {
       trimDragRef.current = side;
+      setTrimDragSide(side);
       trimDragValRef.current = filmTrim;
       trimPreDragFilmMsRef.current = seqClockRef.current.seqTimeMs;
       pauseFilmForTrim();
@@ -953,6 +956,7 @@ export default function Trimmer() {
   function endTrimDrag(): TrimSide | null {
     const side = trimDragRef.current;
     trimDragRef.current = null;
+    setTrimDragSide(null);
     trimDragValRef.current = null;
     trimSeekRef.current = { want: null, busy: false };
     return side;
@@ -981,7 +985,7 @@ export default function Trimmer() {
 
   /**
    * Save a cut's new start and end. Updates the screen and the project cache first, rolls both
-   * back with a visible error if the save fails, and parks the player before the changed join.
+   * back with a visible error if the save fails, and rests the player on the changed edge (see the [clips] effect).
    * Returns whether the save succeeded.
    */
   async function applyCutTrim(cut: Clip, inMs: number | null, outMs: number | null, side: TrimSide): Promise<boolean> {
@@ -1062,15 +1066,6 @@ export default function Trimmer() {
       trimUndoStore.clear(projectId);
       setTrimUndo(null);
     }
-  }
-
-  /** Film-view trim bar track click: seek within the cut only (outside it is not in the film). */
-  function seekWithinTrimCut(ms: number) {
-    if (!filmTrim || trimDragRef.current) return;
-    const idx = inFilmRef.current.findIndex((c) => c.id === filmTrim.cutId);
-    const seq = filmSeqRef.current;
-    if (idx < 0 || !seq || ms < filmTrim.inMs || ms >= filmTrim.outMs) return;
-    seekFilmTo(mediaToFilm(seq, idx, ms));
   }
 
   function togglePlay() {
@@ -1189,7 +1184,10 @@ export default function Trimmer() {
         const seqTop = filmSeqRef.current;
         const pos = seqTop ? filmToItem(seqTop, seqClockRef.current.seqTimeMs) : null;
         const atFilmTop =
-          pos != null && (pos.segIndex === 0 || (pos.kind === "clip" && pos.index === 0 && pos.localMs < 200));
+          pos != null && (pos.segIndex === 0 || (pos.kind === "clip" && pos.index === 0 && pos.localMs < 200))
+          // #42: with a cut selected the player rests on that cut on purpose: Play goes on from there,
+          // not back to the card before it.
+          && !(filmTrimOpenRef.current && pos.kind === "clip");
         if (viewMode === "film"
           && filmModeRef.current
           && !cardHold
@@ -2530,12 +2528,27 @@ export default function Trimmer() {
     trimDragValRef.current = null;
     trimParkRef.current = null;
     trimSeekRef.current = { want: null, busy: false };
+    setTrimDragSide(null);
     setFilmTrim(null);
   }, [viewMode]);
 
-  // #42: after a trim (or its undo or a failed save) changed the cut list, park the player just
-  // before the changed join, paused, so one press of Play shows it. Runs after the render that
-  // rebuilt inFilmRef / filmSeqRef from the new clips.
+  // #42: Escape with no drag running deselects the selected cut. (An Escape during a handle drag is
+  // taken by the strip first, in the capture phase, and cancels the drag instead.)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (!filmTrimOpenRef.current || trimDragRef.current) return;
+      closeFilmTrim();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // #42: after a trim (or its undo or a failed save) changed the cut list, rest the player, paused,
+  // where the handle was let go: on the cut's new first frame (start) or its last frame (end), in
+  // the trimmed cut itself, never the next one. One press of Play continues from there. Runs after
+  // the render that rebuilt inFilmRef / filmSeqRef from the new clips.
   useEffect(() => {
     const park = trimParkRef.current;
     trimParkRef.current = null;
@@ -2608,12 +2621,9 @@ export default function Trimmer() {
   filmIdsRef.current = inFilm.map((c) => c.id);
   inFilmRef.current = inFilm;
   const inFilmCount = inFilm.length;
-  // #42: the cut open in Film view's trim bar, its position, and whether the player shows it now.
-  const filmTrimIdx = filmTrim ? inFilm.findIndex((c) => c.id === filmTrim.cutId) : -1;
-  const filmTrimCut = filmTrimIdx >= 0 ? inFilm[filmTrimIdx] : null;
-  const filmTrimOnScreen = !!filmTrimCut && !cardHold && inFilm[filmPlayIdx]?.id === filmTrimCut.id;
-  // While a drag has moved a point, the handle is the position: the playhead marker would only cover its label.
-  const filmTrimChanged = !!filmTrimCut && (filmTrim!.inMs !== (filmTrimCut.in_ms ?? 0) || filmTrim!.outMs !== (filmTrimCut.out_ms ?? filmTrimCut.duration_ms));
+  // #42: the Undo pill on the strip, offered next to the cut it belongs to when that cut is selected.
+  // deltaMs = the cut's current length minus the length Undo would restore.
+  const trimUndoCut = trimUndo && filmTrim?.cutId === trimUndo.cutId ? inFilm.find((c) => c.id === trimUndo.cutId) ?? null : null;
   const trimUndoVisible = !!trimUndo && inFilm.some((c) => c.id === trimUndo.cutId);
   // #62: displayed runtime subtracts transition overlap (telescoped, like the render).
   const totalMs = effectiveFilmMs(inFilm, readTransitionConfig(projectId ?? ""), readPlacedCards(projectId ?? ""));
@@ -2832,12 +2842,25 @@ export default function Trimmer() {
           transitionConfig={readTransitionConfig(projectId ?? "")}
           cards={filmCardsForStrip}
           onDropCut={viewMode === "clip" ? handleDropCutAtIndex : undefined}
+          trim={viewMode === "film" ? {
+            cutId: filmTrim?.cutId ?? null,
+            inMs: filmTrim?.inMs ?? 0,
+            outMs: filmTrim?.outMs ?? 0,
+            onChange: handleFilmTrimChange,
+            onCommit: commitFilmTrim,
+            onCancel: cancelFilmTrim,
+            onDeselect: closeFilmTrim,
+            undo: trimUndo && trimUndoCut ? {
+              deltaMs: (cutEndMs(trimUndoCut) - cutStartMs(trimUndoCut)) - ((trimUndo.outMs ?? trimUndoCut.duration_ms) - (trimUndo.inMs ?? 0)),
+              onUndo: undoTrim,
+            } : undefined,
+          } : undefined}
         />
       }
     >
       {/* Center content: video area (flex-1) + clip controls column */}
       <div className="flex flex-1 min-w-0 h-full overflow-hidden">
-        {/* Video + TrimBar */}
+        {/* Video + (Clip view) TrimBar */}
         <div className="flex flex-col flex-1 min-w-0 gap-3 px-4 py-3 overflow-hidden">
           {/* Clip / Film toggle — only visible when film has clips */}
           {inFilmCount > 0 && (
@@ -2992,6 +3015,15 @@ export default function Trimmer() {
                 {filmPlayIdx + 1} / {inFilmCount}
               </div>
             )}
+            {/* #42: which edge a handle drag is showing */}
+            {viewMode === "film" && trimDragSide && (
+              <div
+                data-testid="film-trim-tag"
+                className="absolute top-2 right-2 bg-[#FF8A65] text-[#0a0a0a] text-xs font-semibold px-2 py-0.5 rounded pointer-events-none z-10"
+              >
+                {trimDragSide === "in" ? "New start" : "New end"}
+              </div>
+            )}
             {viewMode === "clip" && sourceClips.length > 1 && (
               <div className="absolute top-2 left-2 bg-black/60 text-[#e5e5e5] text-xs px-2 py-0.5 rounded pointer-events-none z-10">
                 {sourceIdx + 1} / {sourceClips.length}
@@ -3128,43 +3160,6 @@ export default function Trimmer() {
                 onCommit={saveCurrentClip}
                 onSeek={handleSeek}
                 onDragCutStart={() => {}}
-              />
-            </div>
-          )}
-
-          {/* #42: Film view -- trim the selected cut. Saves that cut only, on release. */}
-          {viewMode === "film" && filmTrimCut && (
-            <div className="w-full" data-testid="film-trim-panel">
-              <div className="flex items-center justify-between mb-1 px-1">
-                <span className="text-sm text-[#e5e5e5]" data-testid="film-trim-label">
-                  Trimming cut {filmTrimIdx + 1} of {inFilmCount} &middot; {filmTrimCut.filename}
-                </span>
-                <button
-                  type="button"
-                  data-testid="film-trim-done"
-                  onClick={closeFilmTrim}
-                  className="text-xs px-3 py-1 border border-white/30 rounded-md text-[#e5e5e5] hover:border-white/60 hover:bg-white/5 transition-colors"
-                >
-                  Done
-                </button>
-              </div>
-              <TrimBar
-                durationMs={filmTrimCut.duration_ms}
-                inMs={filmTrim!.inMs}
-                outMs={filmTrim!.outMs}
-                currentMs={currentMs}
-                hidePlayhead={!filmTrimOnScreen || filmTrimChanged}
-                waveformData={filmTrimCut.waveform_data ?? sourceClips.find(sc => sc.local_path === filmTrimCut.local_path)?.waveform_data}
-                alreadyCutRegions={clips
-                  .filter(c => c.include === 1 && c.local_path === filmTrimCut.local_path && c.id !== filmTrimCut.id)
-                  .map(c => ({ inMs: c.in_ms ?? 0, outMs: c.out_ms ?? c.duration_ms }))}
-                originalInMs={filmTrimCut.in_ms ?? 0}
-                originalOutMs={filmTrimCut.out_ms ?? filmTrimCut.duration_ms}
-                onInChange={(ms) => handleFilmTrimChange("in", ms)}
-                onOutChange={(ms) => handleFilmTrimChange("out", ms)}
-                onCommit={commitFilmTrim}
-                onCancel={cancelFilmTrim}
-                onSeek={seekWithinTrimCut}
               />
             </div>
           )}
