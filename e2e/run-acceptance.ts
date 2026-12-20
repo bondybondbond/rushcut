@@ -2,7 +2,8 @@
  * run-acceptance.ts (#237) -- ONE command for the mechanical acceptance run.
  *
  *   pnpm accept -- --clips <folder> [--res 4k|1080p] [--out <dir>] [--break stale-proxy]
- *                  [--cuts 20] [--sources 6] [--short 3:2000,6:900] [--fades] [--keep]
+ *                  [--cuts 20] [--sources 6] [--short 3:2000,6:900] [--cut-ms 4500]
+ *                  [--transition crossfade|none] [--fades] [--keep]
  *
  * --clips   folder of raw footage (read-only; only stream-copy excerpts are ever written).
  *           Also taken from RC_ACCEPT_CLIPS. Never committed anywhere.
@@ -13,6 +14,8 @@
  *           (A deleted proxy is not a valid control: the app regenerates it before rendering.)
  * --short   position:milliseconds pairs: cut number `position` (0-based film order) is that long instead
  *           of 4500 ms (#284: short clips on the render's batch boundaries are positions 3, 6, 9, ...).
+ * --transition crossfade (default) or none (#344: straight cuts, the app's default).
+ * --cut-ms  length of every ordinary cut in milliseconds (default 4500).
  * --fades   also set the film's opening and closing fade (dip to black) in Arrange (#291).
  * --keep    leave the QA root (DB, proxies, logs, excerpts) for a post-mortem.
  * --reexport (#309) after the export: wsl --shutdown, change only the music, export again; the
@@ -46,6 +49,10 @@ const brk = arg("break") ?? "";
 const keep = arg("keep") !== undefined;
 if (!clips || !fs.existsSync(clips) || !fs.statSync(clips).isDirectory()) fail("--clips <folder> is required and must exist");
 if (!["4k", "1080p"].includes(res)) fail("--res must be 4k or 1080p");
+const transition = arg("transition") ?? "crossfade";
+if (!["crossfade", "none"].includes(transition)) fail("--transition must be crossfade or none");
+const cutMs = Number(arg("cut-ms") ?? "4500");
+if (!Number.isInteger(cutMs) || cutMs < 1000) fail("--cut-ms must be a whole number of at least 1000");
 if (brk && brk !== "stale-proxy") fail("--break only supports stale-proxy");
 
 const runId = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
@@ -83,6 +90,8 @@ const env = {
   RC_ACCEPT_OUT: out,
   RC_ACCEPT_BREAK: brk,
   RC_ACCEPT_CUTS: arg("cuts") ?? "20",
+  RC_ACCEPT_TRANSITION: transition,
+  RC_ACCEPT_CUT_MS: String(cutMs),
   RC_ACCEPT_SOURCES: arg("sources") ?? "6",
   RC_ACCEPT_SHORT: arg("short") ?? "",
   RC_ACCEPT_RUNID: runId,

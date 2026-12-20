@@ -59,6 +59,7 @@ from .transitions import (
     plan_video_batches,
     resolve_cut_names,
     resolve_cuts,
+    add_open_close_to_batch,
     card_duration_s,
 )
 from .trim import Window, trim_window, video_duration, window_input_args  # partial-GOP trim_smart() (#104) explored and removed --
@@ -1383,6 +1384,8 @@ def run_pipeline(
     # mux. See docs/batch-plan-u1-subbatches.md "Batch U1g".
     # ---------------------------------------------------------------
     BATCH_SIZE = 4
+    # #344: with straight cuts every batch owns its clips whole, so the fades can be part of it.
+    fades_in_batches = not has_xfade
 
     # Mutable progress holder so the outer fallback handler can report which
     # batch was in flight (and its input size) when a failure occurred.
@@ -1407,7 +1410,8 @@ def run_pipeline(
         )
         # May raise ValueError if a boundary clip has no solo region.
         plan, total = plan_video_batches(durations, cut_plan.between_s, batch_size=BATCH_SIZE,
-                                         fps=_fps_float(target_fps_raw))
+                                         fps=_fps_float(target_fps_raw),
+                                         split_on_cuts=not has_xfade)
         progress["total"] = len(plan)
         progress_est_duration_s[0] = total
         log.info(
@@ -1424,6 +1428,11 @@ def run_pipeline(
 
         seg_files: list[Path] = []
         covered_frames = 0
+        # #344: a straight-cut film had one encode, so one encoder. Keep that: if AMF fails on one
+        # batch, the whole film is made with libx264. (Transition films keep their old behaviour.)
+        one_encoder = is_amf and not has_xfade
+        amf_batches: list = []  # libx264 redo commands of the batches AMF has encoded
+        fade_batches: list = []  # (batch, file, planned frames, open, close) for batches with a fade
         for bi, b in enumerate(plan):
             idxs = b["clip_indices"]
             progress["batch"] = bi + 1
@@ -1460,6 +1469,21 @@ def run_pipeline(
             n_frames = round(g_end * fps_f) - round(g_start * fps_f)
             covered_frames += n_frames
 
+            # #344: straight cuts -- the film's fades go into the end batches' own encode.
+            fade_open = fades_in_batches and has_open and bi == 0
+            fade_close = fades_in_batches and has_close and bi == len(plan) - 1
+            max_frames = n_frames
+            if fade_open or fade_close:
+                vfc = add_open_close_to_batch(
+                    vfc, v_out_b, sum(bdurs), mode, output_resolution, target_fps_raw,
+                    _fps_to_tbn(target_fps_raw),
+                    opening_transition=opening_transition if fade_open else "none",
+                    closing_transition=closing_transition if fade_close else "none",
+                    open_dur=cut_plan.open_s, close_dur=cut_plan.close_s,
+                )
+            if fade_close:
+                max_frames += math.ceil(0.1 * fps_f) + 1  # the closing fade's short black tail
+
             seg = seg_tmp / f"u1g_seg_{bi}.mp4"
 
             def _build_batch(b_argv, c_args, in_items, out_path, graph, vmap, nfr):
@@ -1476,9 +1500,9 @@ def run_pipeline(
                     + c_args + [o]
                 )
 
-            cmd = _build_batch(bin_argv, codec_args, bitems, seg, vfc, v_out_b, n_frames)
+            cmd = _build_batch(bin_argv, codec_args, bitems, seg, vfc, v_out_b, max_frames)
 
-            def _fb_batch(_items=bitems, _graph=vfc, _vmap=v_out_b, _seg=seg, _nfr=n_frames):
+            def _fb_batch(_items=bitems, _graph=vfc, _vmap=v_out_b, _seg=seg, _nfr=max_frames):
                 fb_argv, fb_codec, _ = video_encoder_args(
                     mode, output_resolution, win_ffmpeg, force_libx264=True
                 )
@@ -1509,10 +1533,20 @@ def run_pipeline(
 
             _batch_frame = counter.run_frames(round(g_start * fps_f), n_frames, fps_f)
 
-            fell_back = _run_with_amf_fallback(
-                cmd, _fb_batch, on_tick=_batch_tick, total_duration_s=n_frames / fps_f,
-                label=f"batch {bi} transitions={bnames}", on_frame=_batch_frame
-            )
+            if one_encoder and False in encoder_outcome_by_idx.values():
+                ffmpeg_run(_fb_batch())  # #344: an earlier batch already fell back
+                fell_back = True
+            else:
+                fell_back = _run_with_amf_fallback(
+                    cmd, _fb_batch, on_tick=_batch_tick, total_duration_s=n_frames / fps_f,
+                    label=f"batch {bi} transitions={bnames}", on_frame=_batch_frame
+                )
+            if one_encoder and fell_back:
+                while amf_batches:  # redo what AMF already made: never join two encoders (#64)
+                    ffmpeg_run(amf_batches.pop()())
+                encoder_outcome_by_idx.update(dict.fromkeys(encoder_outcome_by_idx, False))
+            elif one_encoder:
+                amf_batches.append(_fb_batch)
             counter.update(g_end)
             encoder_outcome_by_idx[bi] = not fell_back
             # #119: a completed batch is always reported, with or without ticks inside it.
@@ -1522,7 +1556,17 @@ def run_pipeline(
                 "[U1g] batch %d encoder_outcome amf_ok=%s boundary=%s",
                 bi, encoder_outcome_by_idx[bi], is_boundary,
             )
+            if fade_open or fade_close:
+                fade_batches.append((bi, seg, n_frames, fade_open, fade_close))
             seg_files.append(seg)
+
+        # Same ground truth as the boundary re-encode (#114): the measured frame change. Measured
+        # after the loop, so a batch redone on libx264 is measured as it will be joined.
+        for bi, seg, n_frames, fade_open, fade_close in fade_batches:
+            seg_frames = _probe_frame_count(seg)
+            oc_actual_frame_delta[0] += seg_frames - n_frames
+            log.info("[U1g][#344] fade in batch %d open=%s close=%s planned=%d frames=%d",
+                     bi, fade_open, fade_close, n_frames, seg_frames)
 
         # Sync assertion: total frames must telescope to round(total*fps).
         drift_frames = abs(covered_frames - total_frames_expected)
@@ -1693,7 +1737,7 @@ def run_pipeline(
         # boundary_reencode_s itself is declared in the outer run_pipeline
         # scope (near has_open/has_close) so report_analysis() can read it.
 
-        if needs_open_close:
+        if needs_open_close and not fades_in_batches:
             # #65: bake the open/close fade into ONLY the boundary segment(s),
             # before the lossless concat below.
             #
@@ -1834,7 +1878,8 @@ def run_pipeline(
     # #65: open/close-to-black no longer forces the monolithic fallback --
     # the inner content renders segmented and the open/close fade is baked
     # into the boundary segment(s) before the lossless concat.
-    use_batched = len(current_paths) > BATCH_SIZE and has_xfade
+    # #344: straight-cut films too -- one graph holding ~25 4K inputs ran WSL out of memory.
+    use_batched = len(current_paths) > BATCH_SIZE
     did_batched = False
     if use_batched:
         try:
@@ -1868,6 +1913,13 @@ def run_pipeline(
                     "(open/close fade drift). Please retry, or disable one of the "
                     "opening/closing transitions and try again."
                 ) from e
+            if not has_xfade:
+                # #344: the single graph is what runs out of memory at this clip count.
+                log.error("[U1g][#344] straight-cut batch %s/%s failed -- not retrying as one "
+                          "graph: %s", progress["batch"], progress["total"], e, exc_info=True)
+                raise RuntimeError(
+                    "Export failed while joining the clips. Please try again."
+                ) from e
             # Logs-first instrumentation (issue #7): capture full diagnostics on
             # the (exit-15-prone) monolithic fallback so the next in-the-wild
             # failure can be designed against without re-running. Behaviour
@@ -1884,8 +1936,8 @@ def run_pipeline(
             counter.stop()  # #307
 
     if not did_batched:
-        # Monolithic single-graph path: small projects (<= BATCH_SIZE), the
-        # "none"/concat path, or a segmented fallback.
+        # Monolithic single-graph path: small projects (<= BATCH_SIZE), or the
+        # segmented fallback of a film with transitions.
         fc, v_out, a_out = build_filter_complex(
             current_paths, durations, audio_flags, cut_plan,
             transition=transition,

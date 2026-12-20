@@ -150,6 +150,24 @@ print(f"planner: {plans} plans, boundary positions covered {sorted(positions)}, 
       f"smallest own time at a batch cut {min_margin * NTSC:.1f} frame(s)")
 for r in rejected[:10]:
     print("  REJECTED", r)
+# 4. #344 straight-cut films: batches split exactly on the cuts, every element in one batch only
+for n in range(5, 61):
+    d = [rng.randint(1, int(12 * NTSC)) / NTSC for _ in range(n)]
+    batches, total = plan_video_batches(d, [0.0] * (n - 1), batch_size=BATCH, split_on_cuts=True)
+    check("straight cuts: each element once, in order",
+          [k for b in batches for k in b["clip_indices"]] == list(range(n)), str(n))
+    check("straight cuts: at most 4 elements open", all(len(b["clip_indices"]) <= BATCH for b in batches))
+    check("straight cuts: nothing to skip at a batch start", all(b["seg_start_local"] == 0 for b in batches))
+    frames = [round((total if b["seg_end_local"] is None else b["seg_end_global"]) * NTSC)
+              - round(b["seg_start_global"] * NTSC) for b in batches]
+    check("straight cuts: batch frames == its elements' frames",
+          frames == [sum(round(x * NTSC) for x in b["local_durations"]) for b in batches], str(n))
+try:
+    plan_video_batches([5.0] * 6, [0.0, 1.5, 0.0, 0.0, 0.0], split_on_cuts=True)
+    check("split_on_cuts refuses a film with a transition", False)
+except ValueError:
+    pass
+print("straight-cut planner: films of 5..60 elements")
 check("0 planner rejections", not rejected, str(len(rejected)))
 print("PASS" if not failures else f"FAIL ({len(failures)})")
 sys.exit(0 if not failures else 1)

@@ -165,7 +165,8 @@ def card_duration_s(cuts: "CutPlan | None", element_index: int, between_on: bool
 
 
 def plan_video_batches(
-    durations: list[float], cuts: list[float], batch_size: int = 4, fps: float = 30000 / 1001
+    durations: list[float], cuts: list[float], batch_size: int = 4, fps: float = 30000 / 1001,
+    split_on_cuts: bool = False,
 ) -> "tuple[list[dict], float]":
     """Plan overlap-by-one video batches for a memory-bounded segmented xfade render.
 
@@ -174,6 +175,9 @@ def plan_video_batches(
     clip -- invisible because both sides are the same continuous footage.
 
     `cuts` = the between-element lengths from resolve_cuts() (len == len(durations) - 1).
+
+    `split_on_cuts` (#344) = a film with no between-clips transition: nothing spans a cut, so the
+    batches split exactly ON the cuts and share no clip (no clip is decoded twice).
 
     Returns (batches, total_duration). Each batch dict:
         clip_indices      [global clip indices in this batch]
@@ -184,7 +188,9 @@ def plan_video_batches(
         seg_end_global    GLOBAL output time this segment ends
 
     Raises ValueError if any shared boundary clip has no solo region (too short) --
-    caller must fall back to the monolithic path and log loudly.
+    for a transition film the caller falls back to the monolithic path and logs loudly.
+    With split_on_cuts=True it raises ValueError for a film with any transition; a
+    straight-cut film never falls back to the monolithic path (#344), its export fails.
     """
     n = len(durations)
     prefix = [0.0]
@@ -210,6 +216,19 @@ def plan_video_batches(
                 f"-- cannot place batch cut; fall back to monolithic"
             )
         return ((lo_f + hi_f) // 2) / fps
+
+    if split_on_cuts:
+        if any(c > 0 for c in cuts):
+            raise ValueError("split_on_cuts needs a film with straight cuts only")
+        firsts = range(0, n, batch_size)
+        return [{
+            "clip_indices": list(range(s, min(s + batch_size, n))),
+            "local_durations": durations[s : s + batch_size],
+            "seg_start_local": 0.0,
+            "seg_end_local": None if s + batch_size >= n else prefix[s + batch_size] - prefix[s],
+            "seg_start_global": prefix[s],
+            "seg_end_global": prefix[min(s + batch_size, n)],
+        } for s in firsts], total
 
     step = batch_size - 1  # overlap-by-one
     batches_idx: list[tuple[int, int]] = []
@@ -408,7 +427,8 @@ def build_batch_video_fc(
     # with a HARD cut joins with concat, whose timebase must be pinned back before the next
     # xfade, so only then are the inputs pinned to the same value (see _video_join).
     # #232: a copied window keeps its source's timebase, so a batch holding one pins it too.
-    sv_tbn = clip_tbn_str if (any(c <= 0 for c in cuts) or input_prefixes) else None
+    # #344: a one-clip batch is pinned too -- an opening/closing fade may follow it.
+    sv_tbn = clip_tbn_str if (n == 1 or any(c <= 0 for c in cuts) or input_prefixes) else None
     parts = [_sv_node(i, canvas, zoom_vfs, sv_tbn, input_prefixes) for i in range(n)]
     if n == 1:
         parts.append(f"[sv0]null{v_out}")
@@ -435,8 +455,9 @@ def build_audio_only_fc(
     """Audio-only filter_complex over ALL clips (U1g single-pass audio).
 
     per-clip volume -> apad=whole_dur -> chained acrossfade, identical to the audio
-    branch of build_filter_complex (no opening/closing -- the batched path is only
-    used when there is no open/close transition). Optional loudnorm fused on the tail.
+    branch of build_filter_complex, without opening/closing (the batched path applies
+    the open/close sound separately, via build_open_close_audio_fc). Optional loudnorm
+    fused on the tail.
 
     Returns (fc, a_out_label) or ("", "") when no clip has audio.
     """
@@ -585,6 +606,35 @@ def build_open_close_post_fc(
 
     a_out = "[aout]" if has_audio else ""
     return _force_yuv420p_tail("; ".join(parts), "[vout]"), "[vout]", a_out
+
+
+def add_open_close_to_batch(
+    batch_fc: str,
+    v_out: str,
+    batch_duration: float,
+    mode: str,
+    output_resolution: str,
+    target_fps_raw: str,
+    clip_tbn_str: str,
+    opening_transition: str = "none",
+    closing_transition: str = "none",
+    open_dur: float = XFADE_DUR,
+    close_dur: float = XFADE_DUR,
+) -> str:
+    """#344: put the film's opening and/or closing fade INSIDE a batch graph, so the end clips of a
+    straight-cut film are encoded once (as in the single graph), not twice.
+
+    `batch_fc` ends in `v_out`; so does the returned graph. xfade needs a constant frame rate and
+    the black source's timebase, so both are pinned on the batch picture first.
+    """
+    scale_w, scale_h = _canvas_dims(mode, output_resolution)
+    fade_fc, fade_out, _ = build_open_close_post_fc(
+        batch_duration, False, scale_w, scale_h, target_fps_raw,
+        opening_transition, closing_transition, open_dur, close_dur, clip_tbn_str,
+    )
+    body = batch_fc.replace("[vpix]", "[vbodypix]").replace(v_out, "[vbodyraw]")
+    pin = f"[vbodyraw]fps={target_fps_raw},settb={clip_tbn_str}[vbody]"
+    return "; ".join([body, pin, fade_fc.replace("[0:v]", "[vbody]").replace(fade_out, v_out)])
 
 
 def build_open_close_audio_fc(

@@ -78,6 +78,16 @@ CASES = {
     "mono_card": ("mono", 3, {**OPEN, **CLOSE, "cards": [{"text": "Card", "color": "#000000", "position": 1}]}, None),
     "seg20_dip": ("seg", 20, {"transition": "dip_to_black", **OPEN, **CLOSE}, None),
     "mono_mkv": ("mono", 3, {}, None),
+    # --- #344: straight cuts in films of more than 4 elements are batched too ---
+    "hseg_off": ("seg", 6, HARD, None),
+    "hseg_open": ("seg", 6, {**HARD, **OPEN}, "hseg_off"),
+    "hseg_close": ("seg", 6, {**HARD, **CLOSE}, "hseg_off"),
+    "hseg_openclose": ("seg", 6, {**HARD, **OPEN, **CLOSE}, "hseg_off"),
+    "hseg_one": ("seg", 5, {**HARD, **OPEN, **CLOSE}, None),  # the last batch is one clip
+    "hseg_79": ("seg", 9, HARD, None),
+    "hseg_mix": ("seg", 10, {**HARD, **OPEN, **CLOSE,
+                 "cards": [{"text": "Card", "color": "#000000", "position": 5}]}, None),
+    "hseg45": ("seg", 45, HARD, None),
 }
 # What differs from "n copies of the 8 s 29.97 fps clap clip, trimmed 0-8000 ms".
 # out_ms: trim end of every clip; whole: clip positions sent without in/out; short: positions
@@ -91,6 +101,8 @@ VARIANTS = {
     "seg_whole": {"whole": (0, 1, 2, 3, 4, 5)},
     "mono_short": {"short": (1,)},
     "seg_mix": {"whole": (1, 6), "short": (3,)},
+    "hseg_79": {"out_ms": 7900},
+    "hseg_mix": {"whole": (1, 6), "short": (3,)},
     "mono_25": {"fps": (25, 1)},
     "seg_25": {"fps": (25, 1)},
     "mono_5994": {"fps": (60000, 1001)},

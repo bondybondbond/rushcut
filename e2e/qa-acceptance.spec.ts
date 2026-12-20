@@ -37,13 +37,14 @@ const ENV = {
   runId: process.env.RC_ACCEPT_RUNID ?? "run",
   keep: process.env.RC_ACCEPT_KEEP === "1",
   fades: process.env.RC_ACCEPT_FADES === "1",   // #291: opening + closing dip to black
+  transition: process.env.RC_ACCEPT_TRANSITION === "none" ? "none" : "crossfade",   // #344: "none" = the app's default straight cuts
   reexport: process.env.RC_ACCEPT_REEXPORT === "1",   // #309: wsl --shutdown, music-only re-export, expect a cache HIT
 };
 // Set by wdio.qa.conf.ts before() AFTER this module loads, so they are read inside the test.
 let QA_ROOT = "";
 let QA_TEMP = "";
 let QA_APPDATA = "";
-const CUT_MS = 4500;
+const CUT_MS = Number(process.env.RC_ACCEPT_CUT_MS ?? 4500);
 const WSL = (args: string[]) => spawnSync("wsl", ["-d", "Ubuntu-24.04", "-u", "root", "--", ...args], { encoding: "utf8" });
 /** #289: size:mtime of the REAL live timing log, read through WSL (never MSIX-redirected).
  *  "absent" only when stat says the file does not exist; any other failure is null (check not run). */
@@ -105,8 +106,8 @@ describe("#237 reusable acceptance run", function () {
     const state: Partial<AcceptanceInput> & Record<string, any> = {
       res: ENV.res, cutCount: ENV.cuts, runStartMs, proxies: [] as ProxyProbe[], timingRows: [],
       jobLog: null, jobLogMtimeMs: null, analysis: null, output: null, wallRenderS: null,
-      trimmerFirstFrameMs: null, trimmerSignal: null, expectSegmented: ENV.cuts > 4,   // the spec always picks crossfade, and the product segments any crossfade film of more than 4 clips
-      ctx: { proxies: "cold", cache: "cold", transition: "crossfade", fades: ENV.fades, zoom: false },
+      trimmerFirstFrameMs: null, trimmerSignal: null, expectSegmented: ENV.cuts > 4,   // the product segments any film of more than 4 clips, straight cuts included (#344)
+      ctx: { proxies: "cold", cache: "cold", transition: ENV.transition, fades: ENV.fades, zoom: false },
     };
     let phaseError: Error | null = null;
     let jobId = "";
@@ -294,7 +295,7 @@ describe("#237 reusable acceptance run", function () {
         const tt = await $('[data-testid="arrange-tab-transitions"]');
         await tt.waitForExist({ timeout: 10_000 });
         await tt.click();
-        const chip = await $('[data-testid="chip-transition-crossfade"]');
+        const chip = await $(`[data-testid="chip-transition-${ENV.transition}"]`);
         await chip.waitForExist({ timeout: 10_000 });
         await chip.click();
         if (ENV.fades) {
