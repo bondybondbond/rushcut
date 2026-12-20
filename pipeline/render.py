@@ -1918,7 +1918,7 @@ def run_pipeline(
                 log.error("[U1g][#344] straight-cut batch %s/%s failed -- not retrying as one "
                           "graph: %s", progress["batch"], progress["total"], e, exc_info=True)
                 raise RuntimeError(
-                    "Export failed while joining the clips. Please try again."
+                    "Export failed while making the film. Please try again."
                 ) from e
             # Logs-first instrumentation (issue #7): capture full diagnostics on
             # the (exit-15-prone) monolithic fallback so the next in-the-wild

@@ -102,7 +102,7 @@ def case(name: str, transition: str, fail_call: int, hardware: bool):
 
 code, out, segs, st, film = case("a", "none", 2, False)
 check("(a) a failed batch ends the export with the plain error",
-      code == 1 and "ERROR:Export failed while joining the clips. Please try again." in out, out[-300:])
+      code == 1 and "ERROR:Export failed while making the film. Please try again." in out, out[-300:])
 check("(a) the one-graph route never starts", st["one_graph"] == 0, st)
 
 for tag, fail_call, where in (("b", 2, "batch 2 of 3"), ("d", 1, "the first batch (opening fade)"),
