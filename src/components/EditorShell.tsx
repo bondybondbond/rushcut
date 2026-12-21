@@ -28,6 +28,11 @@ interface EditorShellProps {
   /** Content for the left gutter beside the filmstrip (e.g. proxy-prep note). Omit to leave blank. */
   timelineGutter?: ReactNode;
   children: ReactNode;
+  /** #334: true while a load screen covers the content, so the keyboard cannot reach it either.
+   *  The bottom tab bar stays usable. */
+  contentInert?: boolean;
+  /** #334: a row under the title bar for a warning that stays until it is dealt with. */
+  notice?: ReactNode;
 }
 
 export function EditorShell({
@@ -46,14 +51,19 @@ export function EditorShell({
   timelineHud,
   timelineGutter,
   children,
+  contentInert,
+  notice,
 }: EditorShellProps) {
   return (
     <div className="flex flex-col h-screen pb-12 bg-[#0a0a0a] text-[#e5e5e5] overflow-hidden">
+      <div className="contents" inert={contentInert}>
       <TopInfoBar
         projectName={projectName}
         clipCount={clipCount}
         totalMs={totalMs}
       />
+
+      {notice}
 
       <div className="flex flex-col flex-1 overflow-hidden min-h-0">
         {/* Main content row — left panel (optional) + center */}
@@ -93,6 +103,8 @@ export function EditorShell({
             </aside>
           </div>
         )}
+      </div>
+
       </div>
 
       <BottomTabBar

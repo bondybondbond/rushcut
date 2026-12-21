@@ -4,12 +4,13 @@ import { useParams } from "react-router-dom";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import type { Clip, ProjectWithClips } from "@/types/project";
+import type { Clip } from "@/types/project";
 import { EditorShell } from "@/components/EditorShell";
 import { StickyFilmStrip, cardTextColor, type PositionedCard } from "@/components/StickyFilmStrip";
 import { useConfiguredTabs } from "@/hooks/useConfiguredTabs";
 import { fmtMs } from "@/utils/fmtMs";
-import { projectCache } from "@/utils/projectCache";
+import { useProjectClips } from "@/hooks/useProjectClips";
+import { ProjectLoadScreen, ProjectLoadNotice } from "@/components/ProjectLoadState";
 import { readTransitionConfig, readPlacedCards, orderedCardRuns } from "@/utils/buildJobConfig";
 import type { PlacedCard } from "@/utils/buildJobConfig";
 import { effectiveFilmMs, CARD_PLAIN_MS } from "@/utils/filmDuration";
@@ -124,9 +125,7 @@ function readStorage(key: string): SoundState {
 export default function Sound() {
   const { projectId } = useParams<{ projectId: string }>();
 
-  const _cached = projectCache.get(projectId ?? "");
-  const [projectName, setProjectName] = useState(_cached?.name ?? "");
-  const [clips, setClips] = useState<Clip[]>(_cached?.clips ?? []);
+  const { clips, setClips, projectName, hasProject, loadFailed, retryLoad } = useProjectClips(projectId);
   const [musicDir, setMusicDir] = useState<string | null>(null);
   const [trackDurations, setTrackDurations] = useState<Partial<Record<LibraryMood, number>>>({});
   const [customDurationMs, setCustomDurationMs] = useState<number | null>(null);
@@ -483,13 +482,6 @@ export default function Sound() {
 
   useEffect(() => {
     if (!projectId) return;
-    invoke<ProjectWithClips>("get_project", { projectId })
-      .then((data) => {
-        projectCache.set(projectId, { name: data.project.name, clips: data.clips });
-        setProjectName(data.project.name);
-        setClips(data.clips);
-      })
-      .catch(() => {});
     invoke<string>("get_music_dir_cmd")
       .then((dir) => {
         if (!dir) return;
@@ -1989,7 +1981,11 @@ export default function Sound() {
     : <span> &mdash; plays once, then silence</span>;
 
   return (
+    <>
+    {!hasProject && <ProjectLoadScreen failed={loadFailed} onRetry={retryLoad} />}
     <EditorShell
+      notice={<ProjectLoadNotice failed={hasProject && loadFailed} onRetry={retryLoad} />}
+      contentInert={!hasProject}
       projectId={projectId ?? ""}
       projectName={projectName}
       clipCount={clipCount}
@@ -2517,5 +2513,6 @@ export default function Sound() {
         </div>
       </div>
     </EditorShell>
+    </>
   );
 }

@@ -30,6 +30,9 @@ import {
 import { getRenderPref } from "@/utils/renderStore";
 import { runSlotFade, rampVolumeDown, fadeKindFor } from "@/utils/filmCrossfade";
 import { slotReady, slotStale, primeSlot, CARD_WAIT_MAX_MS } from "@/utils/filmSlot";
+import { useProjectClips } from "@/hooks/useProjectClips";
+import { ProjectLoadScreen, ProjectLoadNotice } from "@/components/ProjectLoadState";
+import { BottomTabBar } from "@/components/BottomTabBar";
 import { projectCache } from "@/utils/projectCache";
 import { trimParkMs, trimUndoStore, type TrimSide, type TrimUndo } from "@/utils/trimEdit";
 
@@ -54,9 +57,7 @@ export default function Trimmer() {
   const navigate = useNavigate();
 
   const _cached = projectCache.get(projectId ?? "");
-  const [clips, setClips] = useState<Clip[]>(_cached?.clips ?? []);
-  const [loading, setLoading] = useState(!_cached);
-  const [projectName, setProjectName] = useState(_cached?.name ?? "");
+  const { clips, setClips, projectName, hasProject, loadFailed, retryLoad } = useProjectClips(projectId, onProjectLoaded);
   // Fall back to first in-film clip if all clips are already include=1 (no pantry clips)
   const _firstSource = _cached?.clips.find(c => c.include === 0) ?? _cached?.clips.find(c => c.include === 1) ?? null;
   const [selectedClip, setSelectedClip] = useState<Clip | null>(_firstSource);
@@ -235,31 +236,26 @@ export default function Trimmer() {
   // started (pre-fix it played the hidden clip and the reveal paused it again).
   const pausedSeekRef = useRef<{ slot: "a" | "b"; gen: number; promote: () => void; reload: (srcUrl: string) => void } | null>(null);
 
-  useEffect(() => {
-    if (!projectId) return;
-    invoke<ProjectWithClips>("get_project", { projectId })
-      .then((data) => {
-        projectCache.set(projectId, { name: data.project.name, clips: data.clips });
-        setClips(data.clips);
-        setProjectName(data.project.name);
-        // Fall back to first in-film clip if all clips are already include=1 (no pantry clips)
-        const firstSource = data.clips.find(c => c.include === 0) ?? data.clips.find(c => c.include === 1) ?? null;
-        if (firstSource) {
-          setSelectedClip(firstSource);
-          setInMs(firstSource.in_ms ?? 0);
-          setOutMs(firstSource.out_ms ?? firstSource.duration_ms);
-          setCurrentMs(firstSource.in_ms ?? 0);
-        }
-        const anyWork = data.clips.some((c) => !c.thumbnail_data || (c.has_audio && !c.waveform_data));
-        if (anyWork) {
-          // lowPriority: Upload's own low-priority batch may still be running; a normal-priority
-          // call would join it with two more encoders while the user trims (#327).
-          invoke("generate_proxies_cmd", { projectId, lowPriority: true }).catch(() => {});
-        }
-      })
-      .catch(() => {})
-      .finally(() => setLoading(false));
-  }, [projectId]);
+  function onProjectLoaded(data: ProjectWithClips) {
+    // Fall back to first in-film clip if all clips are already include=1 (no pantry clips)
+    const firstSource = data.clips.find(c => c.include === 0) ?? data.clips.find(c => c.include === 1) ?? null;
+    // #334: a load that answers after the user has picked a clip must not move them off it.
+    const chosen = data.clips.find(c => c.id === selectedIdRef.current);
+    if (chosen) {
+      setSelectedClip(chosen);
+    } else if (firstSource) {
+      setSelectedClip(firstSource);
+      setInMs(firstSource.in_ms ?? 0);
+      setOutMs(firstSource.out_ms ?? firstSource.duration_ms);
+      setCurrentMs(firstSource.in_ms ?? 0);
+    }
+    const anyWork = data.clips.some((c) => !c.thumbnail_data || (c.has_audio && !c.waveform_data));
+    if (anyWork) {
+      // lowPriority: Upload's own low-priority batch may still be running; a normal-priority
+      // call would join it with two more encoders while the user trims (#327).
+      invoke("generate_proxies_cmd", { projectId, lowPriority: true }).catch(() => {});
+    }
+  }
 
   // Batch N: background proxy pre-gen trigger.
   // On unmount (user leaves Trimmer by any path — bottom tab, Home, back),
@@ -534,9 +530,8 @@ export default function Trimmer() {
           setTimeout(() => setToast(null), 2500);
         }
         if (newClips.length === 0) return;
-        const next = [...clips, ...newClips];
-        setClips(next);
-        projectCache.set(projectId, { name: projectName, clips: next });
+        // Appended to the list as it is now: picking and probing take long enough for other edits.
+        setClips((prev) => [...prev, ...newClips.filter((n) => !prev.some((c) => c.id === n.id))]);
         // Boost priority: user explicitly asked for these clips mid-session, unlike Upload's
         // initial bulk import which defers (lowPriority) — see rust-tauri.md's "one
         // normal-priority boost per project" guard, which already covers concurrent-call safety.
@@ -578,7 +573,6 @@ export default function Trimmer() {
     const next = clips.filter(c => c.id !== pantryClip.id);
 
     setClips(next);
-    if (projectId) projectCache.set(projectId, { name: projectName, clips: next });
 
     if (isCurrentlySelected) {
       const fallback = remainingSourceClips[0] ?? remainingInFilm[0] ?? null;
@@ -597,7 +591,7 @@ export default function Trimmer() {
       await invoke("delete_clip_cmd", { clipId: pantryClip.id });
     } catch (err) {
       console.error("[trimmer] remove pantry clip failed, rolling back", err);
-      setClips(prev => [...prev, pantryClip]);
+      setClips(prev => (prev.some((c) => c.id === pantryClip.id) ? prev : [...prev, pantryClip]));
     }
   }
 
@@ -635,7 +629,7 @@ export default function Trimmer() {
         inMs: cutInMs > 0 ? cutInMs : null,
         outMs: cutOutMs < targetClip.duration_ms ? cutOutMs : null,
       });
-      setClips(prev => [...prev, newCut]);
+      setClips(prev => (prev.some((c) => c.id === newCut.id) ? prev : [...prev, newCut]));
       holdEndCardsBefore(newCut.id, true); // #181: appended cut must not jump past an end card
       // #11: a fresh cut clones the source's thumbnail (the 1s frame). Re-extract at the
       // cut's own in-point so the film-strip tile shows the cut's true start frame.
@@ -710,14 +704,13 @@ export default function Trimmer() {
     const filmIdsBeforeDrop = filmIdsRef.current;
     holdEndCardsBefore(newCut.id, insertIndex >= orderedInFilmIds.length - 1);
     setClips(next);
-    if (projectId) projectCache.set(projectId, { name: projectName, clips: next });
 
     try {
       await invoke("reorder_clips_cmd", { clipIds: next.map((c) => c.id) });
     } catch (err) {
       console.error("[trimmer] drop-add reorder failed, rolling back whole add", err);
       setClips(previous);
-      if (projectId) { projectCache.set(projectId, { name: projectName, clips: previous }); savePlacedCards(projectId, cardsBeforeDrop); }
+      if (projectId) savePlacedCards(projectId, cardsBeforeDrop);
       filmIdsRef.current = filmIdsBeforeDrop;
       invoke("delete_clip_cmd", { clipId: newCut.id }).catch(() => {});
       return;
@@ -771,7 +764,7 @@ export default function Trimmer() {
       await invoke("delete_clip_cmd", { clipId: cutClip.id });
     } catch (err) {
       console.error("[trimmer] delete cut failed, rolling back", err);
-      setClips(prev => [...prev, cutClip]);
+      setClips(prev => (prev.some((c) => c.id === cutClip.id) ? prev : [...prev, cutClip]));
     }
   }
 
@@ -803,13 +796,11 @@ export default function Trimmer() {
     }
 
     setClips(next);
-    if (projectId) projectCache.set(projectId, { name: projectName, clips: next });
     try {
       await invoke("reorder_clips_cmd", { clipIds: next.map((c) => c.id) });
     } catch (err) {
       console.error("[trimmer] reorder failed, rolling back", err);
       setClips(previous);
-      if (projectId) projectCache.set(projectId, { name: projectName, clips: previous });
     }
   }
 
@@ -995,7 +986,6 @@ export default function Trimmer() {
       list.map((c) => (c.id === cut.id ? { ...c, in_ms: i, out_ms: o } : c));
     const next = withTrim(clips, inMs, outMs);
     setClips(next);
-    projectCache.set(projectId, { name: projectName, clips: next });
     syncClipViewTrim(cut, inMs, outMs);
     setFilmActiveId(cut.id);
     setFilmTrim({ cutId: cut.id, inMs: inMs ?? 0, outMs: outMs ?? cut.duration_ms });
@@ -1004,11 +994,8 @@ export default function Trimmer() {
       await invoke("update_clip_trim_cmd", { clipId: cut.id, inMs, outMs });
     } catch (err) {
       console.error("[trimmer] trim save failed, putting the cut back", err);
-      // Only this cut goes back: anything else that changed while the save ran is kept. The cache is
-      // put back on its own, so it is right even if the screen was left meanwhile.
+      // Only this cut goes back: anything else that changed while the save ran is kept.
       setClips((prev) => withTrim(prev, cut.in_ms, cut.out_ms));
-      const cached = projectCache.get(projectId);
-      if (cached) projectCache.set(projectId, { ...cached, clips: withTrim(cached.clips, cut.in_ms, cut.out_ms) });
       syncClipViewTrim(cut, cut.in_ms, cut.out_ms);
       setFilmTrim({ cutId: cut.id, inMs: cutStartMs(cut), outMs: cutEndMs(cut) });
       trimParkRef.current = { cutId: cut.id, side };
@@ -2706,15 +2693,17 @@ export default function Trimmer() {
   const canGoPrev = sourceIdx > 0;
   const canGoNext = sourceIdx < sourceClips.length - 1;
 
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-[#0a0a0a] flex items-center justify-center">
-        <span className="inline-block w-8 h-8 border-2 border-[#FF8A65] border-t-transparent rounded-full animate-spin" />
-      </div>
-    );
-  }
+  const loadScreen = (
+    <div className="min-h-screen bg-[#0a0a0a]">
+      <ProjectLoadScreen failed={loadFailed} onRetry={retryLoad} />
+      <BottomTabBar projectId={projectId!} activeTab="trim" configured={configured} />
+    </div>
+  );
+  if (!hasProject) return loadScreen;
 
   if (!clip) {
+    // #334: an old copy with nothing to show and a failed refresh is not "no clips".
+    if (loadFailed) return loadScreen;
     return (
       <div className="min-h-screen bg-[#0a0a0a] text-[#e5e5e5] flex items-center justify-center">
         <div className="text-center space-y-4">
@@ -2764,6 +2753,7 @@ export default function Trimmer() {
 
   return (
     <EditorShell
+      notice={<ProjectLoadNotice failed={loadFailed} onRetry={retryLoad} />}
       projectId={projectId!}
       projectName={projectName}
       clipCount={inFilmCount}

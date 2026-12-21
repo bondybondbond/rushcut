@@ -3,11 +3,12 @@ import { useParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ChevronLeft, ChevronRight, Play, Pause, Shuffle, Trash2 } from "lucide-react";
-import type { Clip, ProjectWithClips, TransitionValue } from "@/types/project";
+import type { Clip, TransitionValue } from "@/types/project";
 import { EditorShell } from "@/components/EditorShell";
 import { StickyFilmStrip, cardTextColor, type PositionedCard } from "@/components/StickyFilmStrip";
 import { useConfiguredTabs } from "@/hooks/useConfiguredTabs";
-import { projectCache } from "@/utils/projectCache";
+import { useProjectClips } from "@/hooks/useProjectClips";
+import { ProjectLoadScreen, ProjectLoadNotice } from "@/components/ProjectLoadState";
 import { fmtMs } from "@/utils/fmtMs";
 import { readTransitionConfig, readPlacedCards, savePlacedCards } from "@/utils/buildJobConfig";
 import type { TransitionConfig, PlacedCard, CardAnimation } from "@/utils/buildJobConfig";
@@ -153,9 +154,7 @@ function kbPreviewDurationSec(clip: Clip | null): number {
 export default function Arrange() {
   const { projectId } = useParams<{ projectId: string }>();
 
-  const _cached = projectCache.get(projectId ?? "");
-  const [projectName, setProjectName] = useState(_cached?.name ?? "");
-  const [clips, setClips] = useState<Clip[]>(_cached?.clips ?? []);
+  const { clips, setClips, projectName, hasProject, loadFailed, retryLoad } = useProjectClips(projectId);
   const [tab, setTab] = useState<ArrangeTab>("zoom");
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
 
@@ -287,17 +286,6 @@ export default function Arrange() {
       return raw ? (JSON.parse(raw) as { mood?: string }).mood ?? null : null;
     } catch { return null; }
   })();
-
-  useEffect(() => {
-    if (!projectId) return;
-    invoke<ProjectWithClips>("get_project", { projectId })
-      .then((data) => {
-        projectCache.set(projectId, { name: data.project.name, clips: data.clips });
-        setProjectName(data.project.name);
-        setClips(data.clips);
-      })
-      .catch(() => {});
-  }, [projectId]);
 
   // Mutate + persist placedCards in one step — called from every mutation path
   // (place/edit/delete) so localStorage and in-memory state never drift. Takes an
@@ -468,11 +456,7 @@ export default function Arrange() {
 
   // Optimistic local patch — keeps the right panel in sync without a refetch.
   function patchClip(clipId: string, patch: Partial<Clip>) {
-    setClips((prev) => {
-      const next = prev.map((c) => (c.id === clipId ? { ...c, ...patch } : c));
-      if (projectId) projectCache.set(projectId, { name: projectName, clips: next });
-      return next;
-    });
+    setClips((prev) => prev.map((c) => (c.id === clipId ? { ...c, ...patch } : c)));
   }
 
   // Reorder film clips (drag-to-reorder on StickyFilmStrip). Merge the new in-film id order back
@@ -487,13 +471,11 @@ export default function Arrange() {
     const merged = clips.map((c) => (orderSet.has(c.id) ? reorderedFilm[k++] : c));
     const next = merged.map((c, i) => ({ ...c, sort_order: i }));
     setClips(next);
-    if (projectId) projectCache.set(projectId, { name: projectName, clips: next });
     try {
       await invoke("reorder_clips_cmd", { clipIds: next.map((c) => c.id) });
     } catch (err) {
       console.error("[arrange] reorder failed, rolling back", err);
       setClips(previous);
-      if (projectId) projectCache.set(projectId, { name: projectName, clips: previous });
     }
   }
 
@@ -916,7 +898,11 @@ export default function Arrange() {
   }
 
   return (
+    <>
+    {!hasProject && <ProjectLoadScreen failed={loadFailed} onRetry={retryLoad} />}
     <EditorShell
+      notice={<ProjectLoadNotice failed={hasProject && loadFailed} onRetry={retryLoad} />}
+      contentInert={!hasProject}
       projectId={projectId ?? ""}
       projectName={projectName}
       clipCount={clipCount}
@@ -2030,5 +2016,6 @@ export default function Arrange() {
         </div>
       </div>
     </EditorShell>
+    </>
   );
 }

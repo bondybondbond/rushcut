@@ -9,6 +9,7 @@ import type { ProjectWithClips, JobConfig, PipelineProgressEvent, Job } from "@/
 import { EditorShell } from "@/components/EditorShell";
 import { useConfiguredTabs } from "@/hooks/useConfiguredTabs";
 import { projectCache } from "@/utils/projectCache";
+import { ProjectLoadScreen } from "@/components/ProjectLoadState";
 import { buildJobConfig, readTransitionConfig, readPlacedCards } from "@/utils/buildJobConfig";
 import { effectiveFilmMs } from "@/utils/filmDuration";
 import { getRenderPref, setRenderPref, removeRenderPref } from "@/utils/renderStore";
@@ -127,6 +128,10 @@ export default function Render() {
   const [inFilmCount, setInFilmCount] = useState(_cachedIncluded.length);
   // #62: displayed runtime subtracts transition overlap (telescoped, like the render).
   const [totalMs, setTotalMs] = useState(() => effectiveFilmMs(_cachedIncluded, readTransitionConfig(projectId ?? ""), readPlacedCards(projectId ?? "")));
+  // #334: the screen is covered until the project has loaded once, or if its load fails.
+  const [hasProject, setHasProject] = useState(!!_cached);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [phase, setPhase] = useState<Phase>("starting");
   // #236: clips whose quality improvement was skipped for lack of free storage. Derived on
   // demand (nothing stored); re-checked every time the pre-render gate is shown.
@@ -478,6 +483,7 @@ export default function Render() {
   useEffect(() => {
     if (!projectId) return;
     let cancelled = false;
+    setLoadFailed(false);
 
     Promise.all([
       invoke<ProjectWithClips>("get_project", { projectId }),
@@ -500,12 +506,16 @@ export default function Render() {
           setFolderError(`Previously used folder is no longer available: ${e}`);
         }
       }
+      // #334: the check above can be slow; a screen already left must not put this answer,
+      // which may predate later edits, back into memory.
+      if (cancelled) return;
 
       projectCache.set(projectId, { name: data.project.name, clips: data.clips });
       const included = data.clips.filter((c) => c.include !== 0);
       const count = included.length;
       // #62/#63: effective runtime (transition overlap subtracted + card seconds added), like the render.
       const ms = effectiveFilmMs(included, readTransitionConfig(projectId), readPlacedCards(projectId));
+      setHasProject(true);
       setInFilmCount(count);
       setTotalMs(ms);
       setProjectName(data.project.name);
@@ -573,14 +583,14 @@ export default function Render() {
       // #13: every render now stops at the "ready" gate (Save-to folder is
       // mandatory) -- previously non-4K projects auto-started with zero clicks.
       setPhase("ready");
-    }).catch(() => {
+    }).catch((err) => {
       if (cancelled) return;
-      setErrorMsg("Failed to load project -- go back and try again.");
-      setPhase("error");
+      invoke("diag_log_cmd", { line: `project-load-failed id=${projectId} err=${String(err)}` }).catch(() => {});
+      setLoadFailed(true);
     });
 
     return () => { cancelled = true; };
-  }, [projectId]);
+  }, [projectId, loadAttempt]);
 
   useEffect(() => {
     if (!jobId) return;
@@ -820,7 +830,12 @@ export default function Render() {
   };
 
   return (
+    <>
+    {(!hasProject || loadFailed) && (
+      <ProjectLoadScreen failed={loadFailed} onRetry={() => setLoadAttempt((n) => n + 1)} />
+    )}
     <EditorShell
+      contentInert={!hasProject || loadFailed}
       projectId={projectId ?? ""}
       projectName={projectName}
       clipCount={inFilmCount}
@@ -1282,5 +1297,6 @@ export default function Render() {
         </div>
       )}
     </EditorShell>
+    </>
   );
 }

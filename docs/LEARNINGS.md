@@ -1819,3 +1819,9 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 **Traps:** (1) low process priority does not protect playback: it covers the processor, not memory or the GPU. (2) A suspended child outlives a crashed parent, so put helpers in a kill-on-close job object; a job kill can report exit code 0, so validate the file, never trust the code. (3) React StrictMode runs unmount cleanups on every open in dev builds, so "on leave" work fires on entry.
 **Comparing two builds with `film-seek.spec.ts`:** pass counts (18 to 21 of 28) say little on 4K clips. Compare picture speed from the `[film-seek-trace]` lines, alternate the builds on the same power source, then repeat a suspect case alone: one case looked worse in 5 of 5 full runs, yet was better than the old build in 4 of 4 isolated pairs.
 **Context:** `src-tauri/src/lib.rs` (`hold_background_work_cmd`, `proc_hold`), `src/pages/Trimmer.tsx`, `e2e/media-pass.spec.ts`.
+
+## React -- a module cache that seeds screens must have one writer (#334, 2026-12-21)
+
+**Problem:** screens seeded state from a module-level cache that some edits updated by hand and others did not, so returning drew an empty film as if it were real.
+**Solution:** `useProjectClips` owns it: the setter writes the cache from the cache's own value, then the screen, so a save that finishes after unmount still lands. A load whose film changed while pending is re-read. Any other loader that writes the cache (Export) must check `cancelled` after every await.
+**Test:** hold a Tauri command by wrapping `window.fetch` (IPC goes through it): delay before sending for a slow load, after the answer for an outdated one. `innerText` still returns text hidden under an overlay; check `elementFromPoint`.
