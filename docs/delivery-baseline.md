@@ -389,3 +389,4 @@ u = unknown.
 | D327 | #327 | product | 2026-12-17 | forward | unknown | unknown | 39 | 791 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) | pushed with #42 |
 | D42 | #42 | product | 2026-12-17 | forward | 0 | 0 | 45 | 812 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) | owner UI points filed as #339 (design preference, not corrections) |
 | D344 | #344 | product | 2026-12-20 | forward | 1 | 1 | unknown | unknown | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
+| D346 | #346 | product | 2026-12-21 | forward | unknown | unknown | unknown | unknown | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
