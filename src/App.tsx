@@ -1,5 +1,5 @@
-import { useEffect } from "react";
-import { Routes, Route, Navigate } from "react-router-dom";
+import { useEffect, type ComponentType } from "react";
+import { Routes, Route, Navigate, useParams } from "react-router-dom";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
 import Upload from "@/pages/Upload";
@@ -9,6 +9,13 @@ import Arrange from "@/pages/Arrange";
 import Sound from "@/pages/Sound";
 import Render from "@/pages/Render";
 import { AppShell } from "@/components/AppShell";
+
+// #334: a new screen for each project. A reused one carried the previous project's clips,
+// selection and refs, and a save finishing late could put them on, or save them against, the other.
+function PerProject({ screen: Screen }: { screen: ComponentType }) {
+  const { projectId } = useParams();
+  return <Screen key={projectId} />;
+}
 
 export default function App() {
   useEffect(() => {
@@ -33,10 +40,10 @@ export default function App() {
         <Route path="/" element={<Navigate to="/upload" replace />} />
         <Route path="/upload" element={<Upload />} />
         <Route path="/library" element={<Library />} />
-        <Route path="/trimmer/:projectId" element={<Trimmer />} />
-        <Route path="/arrange/:projectId" element={<Arrange />} />
-        <Route path="/sound/:projectId" element={<Sound />} />
-        <Route path="/render/:projectId" element={<Render />} />
+        <Route path="/trimmer/:projectId" element={<PerProject screen={Trimmer} />} />
+        <Route path="/arrange/:projectId" element={<PerProject screen={Arrange} />} />
+        <Route path="/sound/:projectId" element={<PerProject screen={Sound} />} />
+        <Route path="/render/:projectId" element={<PerProject screen={Render} />} />
       </Routes>
     </AppShell>
   );

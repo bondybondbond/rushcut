@@ -9,6 +9,7 @@ import type { ProjectWithClips, JobConfig, PipelineProgressEvent, Job } from "@/
 import { EditorShell } from "@/components/EditorShell";
 import { useConfiguredTabs } from "@/hooks/useConfiguredTabs";
 import { projectCache } from "@/utils/projectCache";
+import { editSignature } from "@/hooks/useProjectClips";
 import { ProjectLoadScreen } from "@/components/ProjectLoadState";
 import { buildJobConfig, readTransitionConfig, readPlacedCards } from "@/utils/buildJobConfig";
 import { effectiveFilmMs } from "@/utils/filmDuration";
@@ -484,6 +485,7 @@ export default function Render() {
     if (!projectId) return;
     let cancelled = false;
     setLoadFailed(false);
+    const before = editSignature(projectCache.get(projectId)?.clips);
 
     Promise.all([
       invoke<ProjectWithClips>("get_project", { projectId }),
@@ -509,6 +511,12 @@ export default function Render() {
       // #334: the check above can be slow; a screen already left must not put this answer,
       // which may predate later edits, back into memory.
       if (cancelled) return;
+      // An edit was made while this was loading (a save still finishing), so read again:
+      // the export takes its card positions from the order held in memory.
+      if (editSignature(projectCache.get(projectId)?.clips) !== before) {
+        setLoadAttempt((n) => n + 1);
+        return;
+      }
 
       projectCache.set(projectId, { name: data.project.name, clips: data.clips });
       const included = data.clips.filter((c) => c.include !== 0);

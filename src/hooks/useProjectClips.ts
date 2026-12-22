@@ -5,7 +5,8 @@ import { projectCache } from "@/utils/projectCache";
 
 // The parts of a clip that make up the user's editing. Thumbnails, waveforms and proxies arriving
 // in the background are deliberately left out: they are not edits.
-function editSignature(clips: Clip[] | undefined): string {
+// A load whose signature changed while it was pending may predate an edit, so it is read again.
+export function editSignature(clips: Clip[] | undefined): string {
   return (clips ?? [])
     .map((c) => [c.id, c.include, c.sort_order, c.in_ms, c.out_ms, c.clip_volume, c.zoom_mode, c.focal_x, c.focal_y].join(":"))
     .join("|");

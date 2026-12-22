@@ -10,7 +10,7 @@
  */
 
 import { trackTestProject } from "./helpers/testProjects";
-import { seedRenderPrefs } from "./helpers/renderPrefs";
+import { seedRenderPrefs, readRenderPref } from "./helpers/renderPrefs";
 
 type Inv = { __TAURI_INTERNALS__: { invoke: (c: string, a?: unknown) => Promise<unknown> } };
 type Mode = "holdRequest" | "holdResponse" | "fail";
@@ -331,5 +331,100 @@ describe("Returning to a project (#334)", () => {
     expect(strips[0]).toBe("4000,card,2000");
     expect(strips[1]).toBe(strips[0]);
     expect(strips[2]).toBe(strips[0]);
+  });
+
+  it("an add that finishes after another project is opened does not put the old film on screen", async () => {
+    const first = await createProject("Switch From E2E Test");
+    const second = await createProject("Switch To E2E Test");
+    const oldCut = await browser.execute(async (pid: string) => {
+      const { invoke } = (window as unknown as Inv).__TAURI_INTERNALS__;
+      const p = (await invoke("get_project", { projectId: pid })) as any;
+      return ((await invoke("add_clip_cut_cmd", { projectId: pid, sourceClipId: p.clips[0].id, inMs: 0, outMs: 4000 })) as any).id as string;
+    }, first);
+    await seedRenderPrefs(first, {
+      cards: [{ id: "card1", text: "Before the old cut", subtitle: "", color: "#000000", animation: "none", beforeClipId: oldCut }],
+    });
+    await goTo("/upload");
+    await goTo(`/trimmer/${first}`);
+    const add = await addButton();
+    await intercept("add_clip_cut_cmd", "holdResponse", 4000);
+    await add.click();
+    await goTo(`/trimmer/${second}`); // straight from one project to the other
+    await browser.pause(6000);
+    await restoreFetch();
+    expect(await filmCuts(first)).toBe(2); // the add did happen, on the first project
+    const cards = JSON.parse((await readRenderPref(first, "cards"))!);
+    expect(cards[0].beforeClipId).toBe(oldCut); // and its title card was not moved
+    expect(await filmCuts(second)).toBe(0);
+    await waitForText("Switch To E2E Test"); // the second project's screen really is up
+    await addButton();
+    expect(await $$('[data-testid="filmstrip-clip"]').length).toBe(0);
+  });
+
+  it("Export opened while a dropped cut is still saving keeps the title card in its place", async () => {
+    const id = await createProject("Export Drop E2E Test");
+    const firstCut = await browser.execute(async (pid: string) => {
+      const { invoke } = (window as unknown as Inv).__TAURI_INTERNALS__;
+      await invoke("set_output_folder_cmd", { folder: "C:\\clips" });
+      const p = (await invoke("get_project", { projectId: pid })) as any;
+      const cut = (await invoke("add_clip_cut_cmd", { projectId: pid, sourceClipId: p.clips[0].id, inMs: 0, outMs: 4000 })) as any;
+      return cut.id as string;
+    }, id);
+    await seedRenderPrefs(id, {
+      cards: [{ id: "card1", text: "Before the old cut", subtitle: "", color: "#000000", animation: "none", beforeClipId: firstCut }],
+    });
+    await goTo("/upload");
+    await goTo(`/trimmer/${id}`);
+    await addButton();
+    await $('[data-testid="filmstrip-card-card1"]').waitForExist({ timeout: 15_000 });
+
+    // The add answers after 2 s, Export's loads after 6 s: the order the real backend gives
+    // when Export is opened while the add is still running.
+    await browser.execute(() => {
+      const w = window as any;
+      w.__rcRealFetch ??= window.fetch.bind(window);
+      w.__rcSent = null;
+      window.fetch = async (input: any, init?: any) => {
+        const url = String(input?.url ?? input);
+        if (url.endsWith("/start_job")) {
+          w.__rcSent = typeof init?.body === "string" ? init.body : new TextDecoder().decode(init?.body);
+          return new Response(JSON.stringify("not exporting in this test"), {
+            headers: { "Content-Type": "application/json", "Tauri-Response": "error" },
+          });
+        }
+        const res = await w.__rcRealFetch(input, init);
+        if (url.endsWith("/add_clip_cut_cmd")) await new Promise((r) => setTimeout(r, 2000));
+        // every load: development mode runs the load twice and drops the first answer
+        if (url.endsWith("/get_project")) await new Promise((r) => setTimeout(r, 6000));
+        return res;
+      };
+    });
+    await browser.execute(() => {
+      const track = document.querySelector('[data-testid="filmstrip-clip"]')!.closest(".overflow-x-auto") as HTMLElement;
+      const dt = new DataTransfer();
+      dt.setData("application/x-rushcut-cut", "1");
+      (window as any).__rcDrag = (type: string) => track.dispatchEvent(new DragEvent(type, {
+        bubbles: true, cancelable: true, dataTransfer: dt,
+        clientX: track.getBoundingClientRect().left + 1, clientY: track.getBoundingClientRect().top + 5,
+      }));
+      (window as any).__rcDrag("dragover");
+    });
+    await browser.pause(400); // the drop reads its position from state set by dragover
+    await browser.execute(() => (window as any).__rcDrag("drop"));
+    await goTo(`/render/${id}`);
+    await browser.pause(8000);
+
+    const button = await $('[data-testid="btn-render-film"]');
+    await button.waitForEnabled({ timeout: 20_000 });
+    await button.click();
+    await browser.waitUntil(async () => browser.execute(() => !!(window as any).__rcSent), {
+      timeout: 90_000, timeoutMsg: "the export request was never sent",
+    });
+    const sent = await browser.execute(() => JSON.parse(JSON.parse((window as any).__rcSent).settingsJson));
+    // Film order is now new cut, card, old cut.
+    const rows = JSON.parse(await savedRows(id)) as unknown[][];
+    const film = rows.filter((r) => r[1] === 1).sort((a, b) => (a[2] as number) - (b[2] as number)).map((r) => r[0]);
+    expect(film[1]).toBe(firstCut);
+    expect(sent.cards[0].position).toBe(1);
   });
 });
