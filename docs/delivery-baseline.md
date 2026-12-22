@@ -393,3 +393,4 @@ u = unknown.
 | D345 | #345 | product | 2026-12-21 | forward | unknown | unknown | unknown | unknown | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D334 | #334 | product | 2026-12-22 | forward | 0 | 1 | unknown | unknown | pending | pending | pending | technical | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D349 | #349 | tooling | 2026-12-22 | forward | 1 | 0 | 11 | 259 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
+| D350 | #350 | product | 2026-12-22 | forward | 1 | 2 | 22 | 153 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
