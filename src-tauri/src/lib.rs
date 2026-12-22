@@ -1,4 +1,5 @@
 mod db;
+mod preview_media;
 mod recycle;
 #[cfg(target_os = "windows")]
 mod splash;
@@ -4122,6 +4123,19 @@ pub fn run() {
     }
 
     builder
+        // #329: preview copies reach the window here, not through the 1 MB asset protocol.
+        .register_asynchronous_uri_scheme_protocol(preview_media::SCHEME, |_ctx, request, responder| {
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(match preview_media::proxy_dir() {
+                    Some(dir) => preview_media::serve(&dir, &request),
+                    None => {
+                        let mut r = tauri::http::Response::new(Vec::new());
+                        *r.status_mut() = tauri::http::StatusCode::NOT_FOUND;
+                        r
+                    }
+                });
+            });
+        })
         .plugin(tauri_plugin_dialog::init())
         // Tracks which project IDs currently have a proxy generation in progress.
         // Prevents two concurrent WSL FFmpeg processes writing to the same proxy file

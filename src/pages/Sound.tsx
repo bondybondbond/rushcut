@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { Play, Pause } from "lucide-react";
 import { useParams } from "react-router-dom";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { videoSrc } from "../utils/mediaSrc";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { Clip } from "@/types/project";
@@ -609,7 +610,7 @@ export default function Sound() {
     }
     crossSeekToClip(filmPlayIdxRef.current, mediaMs, seqClockRef.current.seqTimeMs);
     if (n === 2) {
-      (seekPendingRef.current as { reload: (srcUrl: string) => void } | null)?.reload(convertFileSrc(clip.local_path)); // set by the call above
+      (seekPendingRef.current as { reload: (srcUrl: string) => void } | null)?.reload(videoSrc(clip.local_path)); // set by the call above
       setProxyFallbackClipId(clip.id);
     }
     return true;
@@ -661,7 +662,7 @@ export default function Sound() {
       // re-armed), so it lands on the clicked offset and runs the reveal whatever stage failed.
       v.dataset.usingSource = "1";
       setProxyFallbackClipId(clip.id);
-      pend.reload(convertFileSrc(clip.local_path));
+      pend.reload(videoSrc(clip.local_path));
       return;
     }
 
@@ -680,7 +681,7 @@ export default function Sound() {
 
     // Proxy failed -> swap to the original source file: a preload starts at the in-point, a paused
     // clip stays where the sequence clock holds it.
-    const sourceSrc = convertFileSrc(clip.local_path);
+    const sourceSrc = videoSrc(clip.local_path);
     const gen = slotGenRef.current[slot];
     const paused = isActive && inFilmRef.current[filmPlayIdxRef.current]?.id === clip.id;
     v.dataset.usingSource = "1";
@@ -768,7 +769,7 @@ export default function Sound() {
     if (!v) return;
 
     const seekMs = startMs !== undefined ? startMs : (filmClip.in_ms ?? 0);
-    const src = convertFileSrc(filmClip.proxy_path ?? filmClip.local_path);
+    const src = videoSrc(filmClip.proxy_path ?? filmClip.local_path);
 
     slotGenRef.current[slot]++;
     const thisGen = slotGenRef.current[slot];
@@ -812,7 +813,7 @@ export default function Sound() {
     if (!filmClip) return;
     const v = getFilmVideo(slot);
     if (!v) return;
-    const src = convertFileSrc(filmClip.proxy_path ?? filmClip.local_path);
+    const src = videoSrc(filmClip.proxy_path ?? filmClip.local_path);
     slotGenRef.current[slot]++;
     const thisGen = slotGenRef.current[slot];
     v.src = src;
@@ -877,7 +878,7 @@ export default function Sound() {
       if (seekPendingRef.current && playingAtSeek) seekPendingRef.current.gen = gen;
       newV.src = srcUrl;
       stampSlot(newV, filmClip);
-      if (srcUrl !== convertFileSrc(filmClip.proxy_path ?? filmClip.local_path)) newV.dataset.usingSource = "1";
+      if (srcUrl !== videoSrc(filmClip.proxy_path ?? filmClip.local_path)) newV.dataset.usingSource = "1";
       newV.addEventListener("loadedmetadata", () => {
         if (slotGenRef.current[targetSlot] !== gen || !isPending()) return;
         if (!filmPlayingRef.current && !playingAtSeek) return;
@@ -915,7 +916,7 @@ export default function Sound() {
       };
       window.setTimeout(watchdog, SEEK_HANDOVER_TIMEOUT_MS);
     }
-    load(convertFileSrc(filmClip.proxy_path ?? filmClip.local_path));
+    load(videoSrc(filmClip.proxy_path ?? filmClip.local_path));
   }
 
   function stopPreview() {

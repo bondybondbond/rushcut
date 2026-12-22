@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { videoSrc } from "../utils/mediaSrc";
 import { ChevronLeft, ChevronRight, Play, Pause, Shuffle, Trash2 } from "lucide-react";
 import type { Clip, TransitionValue } from "@/types/project";
 import { EditorShell } from "@/components/EditorShell";
@@ -332,8 +332,8 @@ export default function Arrange() {
 
     loadedClipIdRef.current = selectedClip.id;
     const src = selectedClip.proxy_path
-      ? convertFileSrc(selectedClip.proxy_path)
-      : convertFileSrc(selectedClip.local_path);
+      ? videoSrc(selectedClip.proxy_path)
+      : videoSrc(selectedClip.local_path);
     setIsPlaying(false);
     setCurrentMs(0);
     setDurationMs(0);
@@ -415,8 +415,8 @@ export default function Arrange() {
 
     soundLoadedClipIdRef.current = selectedClip.id;
     const src = selectedClip.proxy_path
-      ? convertFileSrc(selectedClip.proxy_path)
-      : convertFileSrc(selectedClip.local_path);
+      ? videoSrc(selectedClip.proxy_path)
+      : videoSrc(selectedClip.local_path);
     setSoundIsPlaying(false);
     setSoundCurrentMs(0);
     setSoundDurationMs(0);
@@ -1090,7 +1090,7 @@ export default function Arrange() {
                               const video = videoRef.current;
                               if (!video || !selectedClip) return;
                               if (selectedClip.proxy_path) {
-                                video.src = convertFileSrc(selectedClip.local_path);
+                                video.src = videoSrc(selectedClip.local_path);
                                 video.load();
                               }
                             }}
@@ -1863,7 +1863,7 @@ export default function Arrange() {
                       const video = soundVideoRef.current;
                       if (!video || !selectedClip) return;
                       if (selectedClip.proxy_path) {
-                        video.src = convertFileSrc(selectedClip.local_path);
+                        video.src = videoSrc(selectedClip.local_path);
                         video.load();
                       }
                     }}

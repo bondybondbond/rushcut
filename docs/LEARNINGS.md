@@ -31,6 +31,12 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 
 ---
 
+## Tauri — the asset protocol caps each range reply at 1,000 KiB, so high-bitrate video freezes (2026-12-22, #329)
+
+**Problem:** 4K preview copies peaking above about 220 Mbps froze for 1-3.4 s, because `asset.rs` answers at most 1000*1024 bytes per request and Chromium waits about 25 ms after each short reply.
+
+**Fix:** preview copies are served by the app's own `preview` scheme (`preview_media.rs`, 4 MiB replies); every clip `<video>` must use `videoSrc()`, never `convertFileSrc()`. When comparing two routes' timing, alternate them in one session: back-to-back blocks overstated the difference.
+
 ## Workflow — `tsc --noEmit` dumps ~20K chars of unrelated `e2e/*.spec.ts` type errors on every run; filter by path from the first invocation
 
 **Problem:** This repo's tsconfig picks up `e2e/**` alongside `src/**`, and the WDIO/Mocha globals (`browser`, `$`, `describe`, `it`, `expect`) aren't typed for a plain `tsc --noEmit` run — every invocation dumps dozens of pre-existing, unrelated "Cannot find name 'browser'" style errors that have nothing to do with whatever `src/` file was just edited. Running it unfiltered burns a full context page confirming errors that were never real.

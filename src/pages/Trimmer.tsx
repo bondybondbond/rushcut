@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { Play, Pause, ChevronLeft, ChevronRight, Trash2 } from "lucide-react";
 import { useNavigate, useParams } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { videoSrc } from "../utils/mediaSrc";
 import { listen } from "@tauri-apps/api/event";
 import { open, confirm } from "@tauri-apps/plugin-dialog";
 import type { Clip, ClipMeta, ProjectWithClips } from "@/types/project";
@@ -1296,7 +1296,7 @@ export default function Trimmer() {
     if (!newV) return;
 
     const seekMs = startMs !== undefined ? startMs : (clipToLoad.in_ms ?? 0);
-    const src = convertFileSrc(clipToLoad.proxy_path ?? clipToLoad.local_path);
+    const src = videoSrc(clipToLoad.proxy_path ?? clipToLoad.local_path);
 
     // Bump generation so any in-flight rVFC from a previous load on this slot is invalidated.
     clipSlotGenRef.current[targetSlot]++;
@@ -1402,7 +1402,7 @@ export default function Trimmer() {
     if (!v) return;
 
     const seekMs = startMs !== undefined ? startMs : (filmClip.in_ms ?? 0);
-    const src = convertFileSrc(filmClip.proxy_path ?? filmClip.local_path);
+    const src = videoSrc(filmClip.proxy_path ?? filmClip.local_path);
 
     // Bump generation so any in-flight rVFC from a previous loadIntoSlot on this slot is invalidated
     slotGenRef.current[slot]++;
@@ -1525,7 +1525,7 @@ export default function Trimmer() {
       if (!duringPlay && pausedSeekRef.current) pausedSeekRef.current.gen = gen;
       // Do NOT touch currentSlot's opacity — leave outgoing frame visible.
       stampSlot(newV, filmClip);
-      if (srcUrl !== convertFileSrc(filmClip.proxy_path ?? filmClip.local_path)) newV.dataset.usingSource = "1";
+      if (srcUrl !== videoSrc(filmClip.proxy_path ?? filmClip.local_path)) newV.dataset.usingSource = "1";
       newV.src = srcUrl;
       newV.addEventListener("loadedmetadata", () => {
         if (gen !== thisGen || !isCurrent()) return; // #305: a newer load owns this element
@@ -1572,7 +1572,7 @@ export default function Trimmer() {
         },
       };
     }
-    load(convertFileSrc(filmClip.proxy_path ?? filmClip.local_path));
+    load(videoSrc(filmClip.proxy_path ?? filmClip.local_path));
   }
 
   /** Pre-load clip[idx] into `slot` and seek to in_ms — do not play. */
@@ -1581,7 +1581,7 @@ export default function Trimmer() {
     if (!filmClip) return;
     const v = getFilmVideo(slot);
     if (!v) return;
-    const src = convertFileSrc(filmClip.proxy_path ?? filmClip.local_path);
+    const src = videoSrc(filmClip.proxy_path ?? filmClip.local_path);
     // #90: bump generation here too — this was previously missing, which meant a
     // preloaded slot's generation still reflected whatever was last loaded via
     // loadIntoSlot/crossSeekToClip, breaking the handleFilmSlotError double-fire guard.
@@ -1970,7 +1970,7 @@ export default function Trimmer() {
     cancelPreviewFades();
     crossSeekToClip(filmPlayIdxRef.current, mediaMs, true, seqClockRef.current.seqTimeMs);
     if (n === 2) {
-      (seekPendingRef.current as { reload: (srcUrl: string) => void } | null)?.reload(convertFileSrc(clip.local_path)); // set by the call above
+      (seekPendingRef.current as { reload: (srcUrl: string) => void } | null)?.reload(videoSrc(clip.local_path)); // set by the call above
       setProxyFallbackClipId(clip.id);
     }
     return true;
@@ -2018,7 +2018,7 @@ export default function Trimmer() {
       // re-armed), so it lands on the clicked offset and runs the reveal whatever stage failed.
       v.dataset.usingSource = "1";
       setProxyFallbackClipId(clip.id);
-      pend.reload(convertFileSrc(clip.local_path));
+      pend.reload(videoSrc(clip.local_path));
       return;
     }
 
@@ -2036,7 +2036,7 @@ export default function Trimmer() {
       }
       v.dataset.usingSource = "1";
       setProxyFallbackClipId(clip.id);
-      ps.reload(convertFileSrc(clip.local_path));
+      ps.reload(videoSrc(clip.local_path));
       return;
     }
 
@@ -2062,7 +2062,7 @@ export default function Trimmer() {
 
     // Proxy failed -> swap to the original source file: a preload starts at the in-point, a paused
     // clip stays where the sequence clock holds it.
-    const sourceSrc = convertFileSrc(clip.local_path);
+    const sourceSrc = videoSrc(clip.local_path);
     const loadGen = slotGenRef.current[slot];
     const paused = isActive && inFilmRef.current[filmPlayIdxRef.current]?.id === clip.id;
     v.dataset.usingSource = "1";
