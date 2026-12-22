@@ -2,7 +2,7 @@
 
 > **Phase goal:** The founder turns a real session's raw clips into a 3–6 min film with music, cards, zoom and transitions, at the quality of their usual Resolve export, and is proud enough to publish it.
 >
-> **Phase 2 exit gate:** "I produced my last three real films from start to finish in RushCut and was proud to publish each of them." Not: paying users. Not: user testing scores. (Earlier gate: `archive/DECISIONS.md` DEC-018, DEC-020.)
+> **Phase 2 exit gate:** "I produced my last three real films from start to finish in RushCut and was proud to publish each of them." Not: paying users. Not: user testing scores. A film that starts from an AI first cut counts if it is corrected and exported in RushCut and published. (Earlier gate: `archive/DECISIONS.md` DEC-018, DEC-020.)
 
 ---
 
@@ -38,7 +38,7 @@ Each batch series has a distinct purpose. When choosing where a new item belongs
 | **V2.x** | UX polish — visual accuracy, discoverability, small quality-of-life improvements | V2.1–V2.3 queued |
 | **V3** | Advanced editor features — multi-version renders, add/remove clips, film-tab trim handles, branding | Deferred |
 | **V4.x** | Pipeline architecture — clean render intermediate (DaVinci-style cache), parallel decode+encode | Deferred |
-| **AI** | AI-powered automation — DJI highlight import, smart defaults, one-tap render, director screen, beat sync | Later phase — P4 wishlist, On Hold |
+| **AI** | AI-powered automation — DJI highlight import, smart defaults, one-tap render, director screen, beat sync | First cut: being proven. Rest: P4 wishlist |
 | **Photos** | Photo montage feature — Ken Burns sequence, frame styles, fan stack animation | Deferred |
 | **Phase3** | Cloud and platform — auth, Stripe, music API, Google Video Intelligence | Out of scope now |
 
@@ -80,7 +80,7 @@ New route `/director/:projectId`, inserted after scan, before the editor.
 
 ## AI Enablement (later phase, P4 wishlist)
 
-> **Not current work:** #24-#28 are On Hold on the board.
+> **Not current work:** #24-#28 are on the Wishlist. Proving an AI first cut on new footage is current work; how it would be delivered is undecided, and nothing here is committed.
 
 **Goal:** A user who doesn't bother with settings gets a good result immediately. Most decisions pre-configured, including auto-trimmed sections pulled from DJI metadata (Osmo Pocket 3 marks highlights in the DJI app).
 
