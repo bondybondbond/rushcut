@@ -10,7 +10,7 @@
  */
 
 import { execFileSync } from "child_process";
-import { statSync } from "fs";
+import { mkdirSync, statSync } from "fs";
 import { trackTestProject } from "./helpers/testProjects";
 
 describe("Full E2E render — /render/:projectId", () => {
@@ -48,6 +48,7 @@ describe("Full E2E render — /render/:projectId", () => {
     // fetched once on mount, so setting it later wouldn't be picked up without
     // a remount. Same permitted-shortcut class as scan_folder/probe_files
     // (.claude/rules/e2e.md) since Browse opens a native picker CDP can't drive.
+    mkdirSync("C:\\clips\\processed", { recursive: true }); // the export folder must exist
     await browser.execute(async () => {
       const { invoke } = (window as any).__TAURI_INTERNALS__;
       await invoke("set_output_folder_cmd", { folder: "C:\\clips\\processed" });
