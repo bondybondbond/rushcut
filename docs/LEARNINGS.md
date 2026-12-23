@@ -1840,3 +1840,9 @@ Follow-up (#334): a route like `/trimmer/:projectId` reuses one screen when only
 **Solution:** cut picture by frame index (`trim=start_frame=A:end_frame=B,setpts=PTS-STARTPTS`), not `-ss` seconds, then compare every stretch frame by frame with the source (SSIM). For sound, start from the clean sources, never a slice of the old mix (a leftover of the old music cannot then be ruled out), and measure the sample offset: `alimiter` adds its attack time (3 ms) as delay.
 **Also:** name each rendered piece after a hash of its inputs and write it to `.part`, then rename: a stopped run leaves nothing that looks finished and unchanged pieces are reused. When a length change moves music, rebuild the music too. Pipe stills to FFmpeg with `out_color_matrix=bt709` and tag the stream, or HD players shift their colours.
 **Photos:** WSL's Python cannot read HEIC; convert with Windows WIC and keep the colour profile and EXIF orientation (value 3 applies to landscape shots too).
+
+## FFmpeg -- finding the real start and end of a music track (#356, 2026-12-23)
+
+**Problem:** the export took the first and last quiet stretch as the edges of a track, so a pause dropped everything on one side of it (one real track lost its first 29 s) and fading endings were cut.
+**Solution:** a `silencedetect` stretch is an edge only if it touches the start or end of the file. Use -60 dB for silence; -35 dB is merely quiet. Take the length by counting decoded samples (`-ac 1 -ar 8000 -f s16le -`): ffmpeg's `time=` stops short of the end and an MP3 header can be wrong.
+**Test:** assert the level of the ending itself (quiet, not merely audible): a needless extra loop also sounds "audible" there.
