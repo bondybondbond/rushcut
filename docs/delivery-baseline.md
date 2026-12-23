@@ -395,3 +395,4 @@ u = unknown.
 | D349 | #349 | tooling | 2026-12-22 | forward | 1 | 0 | 11 | 259 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D350 | #350 | product | 2026-12-22 | forward | 1 | 2 | 22 | 153 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D351 | #351 | product | 2026-12-23 | forward | 3 | 0 | 49 | 583 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
+| D353 | #353 | product | 2026-12-23 | forward | 0 | 1 | 60 | 623 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |

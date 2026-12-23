@@ -1833,3 +1833,10 @@ When adding an entry, reuse one of these tags so category-grep stays reliable. N
 **Test:** hold a Tauri command by wrapping `window.fetch` (IPC goes through it): delay before sending for a slow load, after the answer for an outdated one. `innerText` still returns text hidden under an overlay; check `elementFromPoint`.
 
 Follow-up (#334): a route like `/trimmer/:projectId` reuses one screen when only the id changes, so a save finishing late writes through the old project's closure onto the new project's screen and shared refs. Key the screen on the id (`PerProject` in `App.tsx`) instead of guarding each writer. A test that slows "the first load" must slow every load: dev mode (StrictMode) runs it twice and drops the first answer.
+
+## FFmpeg -- inserting material into a finished film by hand (#353, 2026-12-23)
+
+**Problem:** cutting a finished film into stretches to insert still cards gave stretches that started one frame early, and a rebuilt soundtrack differed from the approved one.
+**Solution:** cut picture by frame index (`trim=start_frame=A:end_frame=B,setpts=PTS-STARTPTS`), not `-ss` seconds, then compare every stretch frame by frame with the source (SSIM). For sound, start from the clean sources, never a slice of the old mix (a leftover of the old music cannot then be ruled out), and measure the sample offset: `alimiter` adds its attack time (3 ms) as delay.
+**Also:** name each rendered piece after a hash of its inputs and write it to `.part`, then rename: a stopped run leaves nothing that looks finished and unchanged pieces are reused. When a length change moves music, rebuild the music too. Pipe stills to FFmpeg with `out_color_matrix=bt709` and tag the stream, or HD players shift their colours.
+**Photos:** WSL's Python cannot read HEIC; convert with Windows WIC and keep the colour profile and EXIF orientation (value 3 applies to landscape shots too).
