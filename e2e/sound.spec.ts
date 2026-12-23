@@ -4,7 +4,7 @@
  * mood chip selection, volume chip visibility, sessionStorage persistence, and back-navigation.
  * Run: pnpm test:e2e:sound
  *
- * Requires C:\clips\ to contain at least 1 video file.
+ * Requires C:\clips\samples\ to contain at least 1 video file.
  */
 
 import path from "path";
@@ -22,7 +22,7 @@ function ensureScreenshotsDir() {
 async function createSoundProject(): Promise<string | null> {
   return browser.execute(async () => {
     const { invoke } = (window as any).__TAURI_INTERNALS__;
-    const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
+    const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
     if (!metas || metas.length === 0) return null;
     const clips = metas.slice(0, 3).map((m: any) => ({
       filename: m.filename,

@@ -1,7 +1,7 @@
 /**
  * Trim-film spec (#42): trimming the selected cut by dragging its edges on the film strip, in
  * Trim's Film view. Runs in the isolated QA app: pnpm test:e2e:qa:trimfilm
- * Requires C:\clips\ to hold at least 3 clips of 9 s or more.
+ * Requires C:\clips\samples\ to hold at least 3 clips of 9 s or more.
  *
  * Film: cut A, cut B (zoom + focal point + volume), cut C, each 5 s, no transition.
  * Everything is driven from the strip with real WebDriver pointer actions on the handles
@@ -208,8 +208,8 @@ async function waitRest(id: string, film: number, mediaMs: number, label: string
 async function makeFilm(name: string, nSources: number, cuts: Array<{ src: number; inMs: number; outMs: number }>): Promise<{ id: string; cutIds: string[] }> {
   const made: { id: string; cutIds: string[] } | string = await browser.execute(async (nm: string, n: number, cs: Array<{ src: number; inMs: number; outMs: number }>) => {
     const { invoke } = (window as any).__TAURI_INTERNALS__;
-    const metas: any[] = (await invoke("scan_folder", { folderPath: "C:\\clips" })).filter((m: any) => m.duration_ms >= 9000);
-    if (metas.length === 0) return "need clips of 9 s or more in C:\\clips";
+    const metas: any[] = (await invoke("scan_folder", { folderPath: "C:\\clips\\samples" })).filter((m: any) => m.duration_ms >= 9000);
+    if (metas.length === 0) return "need clips of 9 s or more in C:\\clips\\samples";
     const use = Array.from({ length: n }, (_, i) => metas[i % metas.length]);
     const id = await invoke("create_project", { name: nm, clips: use.map((m: any) => ({
       filename: m.filename, local_path: m.local_path, size_bytes: m.size_bytes, duration_ms: m.duration_ms,
@@ -258,7 +258,7 @@ describe("Trim a cut by its handles on the film strip (#42)", () => {
 
     const id: string | null = await browser.execute(async () => {
       const { invoke } = (window as any).__TAURI_INTERNALS__;
-      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
+      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
       const use = metas.filter((m) => m.duration_ms >= 9000).slice(0, 3);
       if (use.length < 3) return null;
       return invoke("create_project", { name: "Trim Film E2E", clips: use.map((m: any) => ({
@@ -266,7 +266,7 @@ describe("Trim a cut by its handles on the film strip (#42)", () => {
         width: m.width, height: m.height, has_audio: m.has_audio, thumbnail_data: m.thumbnail_data ?? null })) });
     });
     trackTestProject(id);
-    if (!id) throw new Error("need 3 clips of 9 s or more in C:\\clips");
+    if (!id) throw new Error("need 3 clips of 9 s or more in C:\\clips\\samples");
     projectId = id;
 
     const ids: string[] = await browser.execute(async (pid: string) => {
@@ -858,7 +858,7 @@ describe("Trim a cut whose source was removed, and a 0.5 s cut between transitio
   before(async () => {
     const made: any = await browser.execute(async () => {
       const { invoke } = (window as any).__TAURI_INTERNALS__;
-      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
+      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
       const use = metas.filter((m) => m.duration_ms >= 9000).slice(0, 3);
       const id = await invoke("create_project", { name: "Trim Orphan E2E", clips: use.map((m: any) => ({
         filename: m.filename, local_path: m.local_path, size_bytes: m.size_bytes, duration_ms: m.duration_ms,

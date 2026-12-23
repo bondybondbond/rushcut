@@ -8,7 +8,7 @@
  * jobsMap staleness case (T6) is verified manually via chrome-devtools.
  *
  * Pre-conditions:
- * - C:\clips\ contains at least 1 video file
+ * - C:\clips\samples\ contains at least 1 video file
  * - Tauri binary compiled (debug)
  * - msedgedriver.exe in PATH matching Edge/WebView2 version
  */
@@ -24,8 +24,8 @@ describe("Library — project cards and routing", () => {
     await browser.pause(1500);
     const result = await browser.execute(async () => {
       const { invoke } = (window as any).__TAURI_INTERNALS__;
-      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
-      if (!metas || metas.length === 0) throw new Error("No clips in C:\\clips");
+      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
+      if (!metas || metas.length === 0) throw new Error("No clips in C:\\clips\\samples");
       const clips = metas.slice(0, 1).map((m: any) => ({
         filename: m.filename,
         local_path: m.local_path,

@@ -15,7 +15,7 @@
  * seek onto a card plays through (4), music follows the click (5, Sound only, real <audio>),
  * a clicked clip that cannot load ends the seek (5d).
  *
- * Run:  pnpm test:e2e:qa:seek   (needs >= 6 clips of >= 6 s in C:\clips)
+ * Run:  pnpm test:e2e:qa:seek   (needs >= 6 clips of >= 6 s in C:\clips\samples)
  */
 import { trackTestProject } from "./helpers/testProjects";
 import { seedRenderPrefs } from "./helpers/renderPrefs";
@@ -29,7 +29,7 @@ const BACK_TOL_MS = 40;
 const AHEAD_SLACK_MS = 250;
 const REVEAL_TIMEOUT_MS = 6000;
 // Real music is a short-seek audio file. QA has no music library, so by default the longest clip in
-// C:\clips stands in as the "custom" track; its audio element needs ~0.6 s to start after a seek, which
+// C:\clips\samples stands in as the "custom" track; its audio element needs ~0.6 s to start after a seek, which
 // is not the app's lag. Set RC_SEEK_MUSIC to a >= 40 s mp3 for the strict 250 ms music check.
 const MUSIC_FILE = process.env.RC_SEEK_MUSIC ?? "";
 const MUSIC_TOL_MS = MUSIC_FILE ? 250 : 1200;
@@ -50,7 +50,7 @@ type Inv = (c: string, a?: unknown) => Promise<unknown>;
 async function seed(name: string, fakeIndex: number | null, cutCount: number, music: string): Promise<{ id: string; cuts: string[]; musicPath: string } | null> {
   const made = await browser.execute(async (nm: string, fake: number | null, n: number, music: string) => {
     const { invoke } = (window as unknown as { __TAURI_INTERNALS__: { invoke: Inv } }).__TAURI_INTERNALS__;
-    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips" })) as Array<Record<string, unknown>>;
+    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips\\samples" })) as Array<Record<string, unknown>>;
     const good = (metas ?? []).filter((m) => Number(m.duration_ms) >= 6000);
     if (good.length < n) return null;
     const picked = good.slice(0, n).map((m, i) => ({
@@ -444,7 +444,7 @@ describe("#278 seek during playback (film timeline)", () => {
   before(async () => {
     await reachAppRoute();
     project = await seed("Film-seek E2E", null, 6, MUSIC_FILE);
-    if (!project) throw new Error("C:\\clips needs >= 6 clips of >= 6 s to run this spec");
+    if (!project) throw new Error("C:\\clips\\samples needs >= 6 clips of >= 6 s to run this spec");
     trackTestProject(project.id);
     await seedRenderPrefs(project.id, {
       transition: { between: "crossfade", opening: "none", closing: "none", shuffleBetween: false },

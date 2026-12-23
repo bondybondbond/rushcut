@@ -71,8 +71,8 @@ def test_failure_path_end_to_end():
 
 
 def _first_clip():
-    return next((p for p in sorted(Path("/mnt/c/clips").glob("*")) if p.suffix.lower() == ".mp4"), None) \
-        if Path("/mnt/c/clips").exists() else None
+    return next((p for p in sorted(Path("/mnt/c/clips/samples").glob("*")) if p.suffix.lower() == ".mp4"), None) \
+        if Path("/mnt/c/clips/samples").exists() else None
 
 
 def test_real_forced_failure_after_scratch_exists():
@@ -82,7 +82,7 @@ def test_real_forced_failure_after_scratch_exists():
     if clip is None:
         global CANCEL_SKIPPED
         CANCEL_SKIPPED = True
-        print("SKIP real-failure test: no clip in /mnt/c/clips")
+        print("SKIP real-failure test: no clip in /mnt/c/clips/samples")
         return
     with tempfile.TemporaryDirectory() as base:
         bad = Path(base) / "truncated.mp4"
@@ -112,14 +112,14 @@ def test_real_forced_failure_after_scratch_exists():
 
 def test_cancel_mid_render_leaves_nothing_and_no_orphans(repeat=5):
     """SIGTERM the process group of a real render (as cancel_render_cmd does), `repeat`
-    times in a row. Needs one real clip under /mnt/c/clips (read-only use)."""
+    times in a row. Needs one real clip under /mnt/c/clips/samples (read-only use)."""
     import os, signal, time
-    clips = sorted(p for p in Path("/mnt/c/clips").glob("*") if p.suffix.lower() == ".mp4") \
-        if Path("/mnt/c/clips").exists() else []
+    clips = sorted(p for p in Path("/mnt/c/clips/samples").glob("*") if p.suffix.lower() == ".mp4") \
+        if Path("/mnt/c/clips/samples").exists() else []
     if not clips:
         global CANCEL_SKIPPED
         CANCEL_SKIPPED = True
-        print("SKIP cancel test: no clip in /mnt/c/clips")
+        print("SKIP cancel test: no clip in /mnt/c/clips/samples")
         return
     c = str(clips[0])
     win_clip = "C:\\" + c[len("/mnt/c/"):].replace("/", "\\")

@@ -33,7 +33,7 @@ c.commit()
 let lockProc: ChildProcess | null = null;
 
 async function makeProject(name: string): Promise<string> {
-  const metas = await invoke<any[]>("scan_folder", { folderPath: "C:/clips" });
+  const metas = await invoke<any[]>("scan_folder", { folderPath: "C:/clips/samples" });
   const m = metas[0];
   const clips = [{
     filename: m.filename, local_path: m.local_path, size_bytes: m.size_bytes, duration_ms: m.duration_ms,

@@ -40,7 +40,7 @@ async function setup(): Promise<string | null> {
   for (let attempt = 0; attempt < 6 && !projectId; attempt++) {
     projectId = (await browser.execute(async () => {
       const { invoke } = (window as unknown as Inv).__TAURI_INTERNALS__;
-      const metas = (await invoke("scan_folder", { folderPath: "C:\\clips" })) as Array<Record<string, unknown>>;
+      const metas = (await invoke("scan_folder", { folderPath: "C:\\clips\\samples" })) as Array<Record<string, unknown>>;
       if (!metas || metas.length < 1) return null;
       const m = metas[0];
       const clips = [{
@@ -103,7 +103,7 @@ async function dropCut(atStart: boolean) {
 describe("#181 -- end card holds its position when a clip is added", () => {
   it("button add: card is re-anchored before the new cut", async () => {
     const projectId = await setup();
-    expect(projectId).not.toBeNull(); // never pass vacuously (setup returns null if C:\clips has no clip)
+    expect(projectId).not.toBeNull(); // never pass vacuously (setup returns null if C:\clips\samples has no clip)
     if (!projectId) return;
     const before = await filmIds(projectId);
     expect(before.length).toBe(2);
@@ -119,7 +119,7 @@ describe("#181 -- end card holds its position when a clip is added", () => {
   // Verified 2026-11-22: fails when the stale-list bug is re-introduced (filmIdsRef -> click-time inFilm).
   it("two overlapping adds: card stays before the FIRST new cut ([.., card, A, B])", async () => {
     const projectId = await setup();
-    expect(projectId).not.toBeNull(); // never pass vacuously (setup returns null if C:\clips has no clip)
+    expect(projectId).not.toBeNull(); // never pass vacuously (setup returns null if C:\clips\samples has no clip)
     if (!projectId) return;
     await browser.execute(() => {
       const b = document.querySelector('[data-testid="btn-add-to-film"]') as HTMLButtonElement;
@@ -136,7 +136,7 @@ describe("#181 -- end card holds its position when a clip is added", () => {
 
   it("drop at strip end: card is re-anchored before the dropped cut", async () => {
     const projectId = await setup();
-    expect(projectId).not.toBeNull(); // never pass vacuously (setup returns null if C:\clips has no clip)
+    expect(projectId).not.toBeNull(); // never pass vacuously (setup returns null if C:\clips\samples has no clip)
     if (!projectId) return;
     await dropCut(false);
     const after = await filmIds(projectId);
@@ -146,7 +146,7 @@ describe("#181 -- end card holds its position when a clip is added", () => {
 
   it("negative: drop mid-film (index 0) leaves the end card alone", async () => {
     const projectId = await setup();
-    expect(projectId).not.toBeNull(); // never pass vacuously (setup returns null if C:\clips has no clip)
+    expect(projectId).not.toBeNull(); // never pass vacuously (setup returns null if C:\clips\samples has no clip)
     if (!projectId) return;
     await dropCut(true);
     const after = await filmIds(projectId);

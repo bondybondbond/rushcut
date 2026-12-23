@@ -12,7 +12,7 @@
  *
  *   pnpm exec wdio run wdio.qa.conf.ts --spec e2e/qa-isolation.spec.ts --spec e2e/strip-stamps.spec.ts
  *
- * Needs >= 3 clips in C:\clips (same as film-mode.spec.ts). Set STRIP_SHOT_DIR to also save one
+ * Needs >= 3 clips in C:\clips\samples (same as film-mode.spec.ts). Set STRIP_SHOT_DIR to also save one
  * strip screenshot per scenario.
  */
 import { trackTestProject } from "./helpers/testProjects";
@@ -46,7 +46,7 @@ async function gotoRoute(id: string, screen: "arrange" | "sound") {
 async function seedProject(count = 3): Promise<{ projectId: string; cutIds: string[] } | null> {
   const projectId = await browser.execute(async () => {
     const { invoke } = (window as unknown as { __TAURI_INTERNALS__: { invoke: (c: string, a?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
-    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips" })) as Array<Record<string, unknown>>;
+    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips\\samples" })) as Array<Record<string, unknown>>;
     if (!metas || metas.length < 3) return null;
     const clips = metas.slice(0, 3).map((m) => ({
       filename: m.filename,

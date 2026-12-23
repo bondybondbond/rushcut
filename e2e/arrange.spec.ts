@@ -4,7 +4,7 @@
  * transition chip rendering and persistence, bottom tab bar active state.
  * Run: pnpm test:e2e:arrange
  *
- * Requires C:\clips\ to contain at least 2 video files.
+ * Requires C:\clips\samples\ to contain at least 2 video files.
  */
 
 import path from "path";
@@ -22,7 +22,7 @@ function ensureScreenshotsDir() {
 async function createArrangeProject(): Promise<string | null> {
   return browser.execute(async () => {
     const { invoke } = (window as any).__TAURI_INTERNALS__;
-    const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
+    const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
     if (!metas || metas.length === 0) return null;
     const clips = metas.slice(0, 3).map((m: any) => ({
       filename: m.filename,

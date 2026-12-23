@@ -2,7 +2,7 @@
  * Trimmer via real navigation — navigates Library -> "Open project" -> /trimmer/.
  * Validates the full navigation flow, not just the Trimmer component in isolation.
  * (trimmer.spec.ts covers the component via pushState shortcut; this spec tests the journey.)
- * Requires C:\clips\ to contain at least 1 video file.
+ * Requires C:\clips\samples\ to contain at least 1 video file.
  * Run: pnpm test:e2e:editor
  */
 
@@ -11,7 +11,7 @@ import { trackTestProject } from "./helpers/testProjects";
 async function createEvalProject(): Promise<string | null> {
   return browser.execute(async () => {
     const { invoke } = (window as any).__TAURI_INTERNALS__;
-    const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
+    const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
     if (!metas || metas.length === 0) return null;
     // Limit to first 3 clips — keeps test setup time bounded regardless of folder size
     const clips = metas.slice(0, 3).map((m: any) => ({

@@ -14,7 +14,7 @@
  * one extra case per screen runs with a crossfade and checks order only.
  *
  * Run:  pnpm exec wdio run wdio.qa.conf.ts --spec e2e/qa-isolation.spec.ts --spec e2e/card-seam.spec.ts
- * (needs >= 5 clips of >= 8 s in C:\clips)
+ * (needs >= 5 clips of >= 8 s in C:\clips\samples)
  */
 import { trackTestProject } from "./helpers/testProjects";
 import { seedRenderPrefs } from "./helpers/renderPrefs";
@@ -53,7 +53,7 @@ async function reachAppRoute() {
 async function seed() {
   const made = await browser.execute(async (ranges: Array<[number, number]>) => {
     const { invoke } = (window as unknown as { __TAURI_INTERNALS__: { invoke: Inv } }).__TAURI_INTERNALS__;
-    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips" })) as Array<Record<string, unknown>>;
+    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips\\samples" })) as Array<Record<string, unknown>>;
     const picked = (metas ?? []).filter((m) => Number(m.duration_ms) >= 8000).slice(0, ranges.length).map((m) => ({
       filename: m.filename, local_path: m.local_path, size_bytes: m.size_bytes, duration_ms: m.duration_ms,
       width: m.width, height: m.height, has_audio: m.has_audio, thumbnail_data: m.thumbnail_data ?? null,
@@ -333,7 +333,7 @@ describe("#305/#300 the hand-over around a title card", () => {
   before(async () => {
     await reachAppRoute();
     project = await seed();
-    if (!project) throw new Error("C:\\clips needs >= 5 clips of >= 8 s to run this spec");
+    if (!project) throw new Error("C:\\clips\\samples needs >= 5 clips of >= 8 s to run this spec");
     trackTestProject(project.id);
     await seedRenderPrefs(project.id, {
       transition: transitionOf("none"),

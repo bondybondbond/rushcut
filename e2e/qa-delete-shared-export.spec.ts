@@ -19,7 +19,7 @@ const SETTINGS = JSON.stringify({ output_resolution: "1080p", transition: "none"
 const NAME = `QA320 same name ${Date.now().toString(36)}`;
 
 async function makeProject(): Promise<string> {
-  const metas = await invoke<any[]>("scan_folder", { folderPath: "C:/clips" });
+  const metas = await invoke<any[]>("scan_folder", { folderPath: "C:/clips/samples" });
   const m = metas[0];
   const id = await invoke<string>("create_project", {
     name: NAME,

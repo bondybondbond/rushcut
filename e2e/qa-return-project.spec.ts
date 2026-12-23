@@ -2,7 +2,7 @@
  * #334 -- returning to a project must never show an empty or outdated film.
  * Runs in the isolated QA app:
  *   pnpm test:e2e:qa --spec e2e/qa-isolation.spec.ts --spec e2e/qa-return-project.spec.ts
- * Requires C:\clips\ to contain at least 2 video files.
+ * Requires C:\clips\samples\ to contain at least 2 video files.
  * Commands are held or failed by patching the page's fetch (Tauri IPC goes through it):
  *   "holdRequest"  -- the command is sent late (a slow load)
  *   "holdResponse" -- the command runs now and answers late (an answer that predates a later edit)
@@ -66,11 +66,11 @@ async function hits(): Promise<number> {
 async function createProject(name: string): Promise<string> {
   const id = await browser.execute(async (n: string) => {
     const { invoke } = (window as unknown as Inv).__TAURI_INTERNALS__;
-    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips" })) as any[];
+    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips\\samples" })) as any[];
     if (!metas || metas.length < 2) return null;
     return (await invoke("create_project", { name: n, clips: metas.slice(0, 2) })) as string;
   }, name);
-  if (!id) throw new Error("Could not create test project (need 2 clips in C:\\clips)");
+  if (!id) throw new Error("Could not create test project (need 2 clips in C:\\clips\\samples)");
   trackTestProject(id);
   return id;
 }

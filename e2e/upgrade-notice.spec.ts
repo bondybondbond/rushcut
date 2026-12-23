@@ -35,7 +35,7 @@ async function reachAppRoute() {
 async function seedProject(): Promise<string | null> {
   const projectId = await browser.execute(async () => {
     const { invoke } = (window as unknown as { __TAURI_INTERNALS__: Internals }).__TAURI_INTERNALS__;
-    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips" })) as Array<Record<string, unknown>>;
+    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips\\samples" })) as Array<Record<string, unknown>>;
     if (!metas || metas.length < 2) return null;
     const clips = metas.slice(0, 2).map((m) => ({
       filename: m.filename,
@@ -83,7 +83,7 @@ describe("#236 -- skipped-quality-improvement notice on the Render screen", () =
   });
 
   it("the command is registered and returns a list", async () => {
-    expect(projectId).not.toBeNull(); // a silent early return would be a false pass (needs >= 2 clips in C:\clips)
+    expect(projectId).not.toBeNull(); // a silent early return would be a false pass (needs >= 2 clips in C:\clips\samples)
     const res = await browser.execute(async (id: string) => {
       const { invoke } = (window as unknown as { __TAURI_INTERNALS__: Internals }).__TAURI_INTERNALS__;
       return (await invoke("get_upgrade_space_notice_cmd", { projectId: id })) as unknown;
@@ -92,7 +92,7 @@ describe("#236 -- skipped-quality-improvement notice on the Render screen", () =
   });
 
   it("negative: nothing skipped -> no panel on the pre-render screen", async () => {
-    expect(projectId).not.toBeNull(); // a silent early return would be a false pass (needs >= 2 clips in C:\clips)
+    expect(projectId).not.toBeNull(); // a silent early return would be a false pass (needs >= 2 clips in C:\clips\samples)
     await goto(`/render/${projectId}`, "/render/");
     await (await $('[data-testid="btn-render-film"]')).waitForExist({ timeout: 15_000 });
     await browser.pause(800); // let the notice query settle

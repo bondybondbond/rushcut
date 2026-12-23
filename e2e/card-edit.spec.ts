@@ -27,7 +27,7 @@ async function reachAppRoute() {
 async function seedProject(): Promise<string | null> {
   const projectId = await browser.execute(async () => {
     const { invoke } = (window as unknown as { __TAURI_INTERNALS__: { invoke: (c: string, a?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
-    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips" })) as Array<Record<string, unknown>>;
+    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips\\samples" })) as Array<Record<string, unknown>>;
     if (!metas || metas.length < 2) return null;
     const clips = metas.slice(0, 2).map((m) => ({
       filename: m.filename,

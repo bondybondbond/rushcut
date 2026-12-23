@@ -1,7 +1,7 @@
 /**
  * Trim-cut spec (#42) -- update_clip_trim_cmd changes only a clip's start and end.
  * Runs in the isolated QA app: pnpm test:e2e:qa:trimcut
- * Requires C:\clips\ to contain at least 2 video files (each at least 9 s long).
+ * Requires C:\clips\samples\ to contain at least 2 video files (each at least 9 s long).
  * No UI navigation: everything goes through invoke().
  */
 
@@ -92,7 +92,7 @@ describe("Trim-only save (#42)", () => {
 
     const id: string | null = await browser.execute(async () => {
       const { invoke } = (window as any).__TAURI_INTERNALS__;
-      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
+      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
       if (!metas || metas.length < 2) return null;
       const clips = metas.slice(0, 2).map((m: any) => ({
         filename: m.filename,
@@ -107,7 +107,7 @@ describe("Trim-only save (#42)", () => {
       return invoke("create_project", { name: "Trim Cut E2E Test", clips });
     });
     trackTestProject(id);
-    if (!id) throw new Error("Could not create test project (need 2 clips in C:\\clips)");
+    if (!id) throw new Error("Could not create test project (need 2 clips in C:\\clips\\samples)");
     projectId = id;
 
     const rows = Object.values(await readRows(projectId)) as any[];

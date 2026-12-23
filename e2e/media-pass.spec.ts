@@ -2,7 +2,7 @@
  * Media-pass spec: the thumbnail / waveform pass runs once per need, at low priority, and
  * leaving or re-entering Trim does not redo it.
  * Runs in the isolated QA app: pnpm test:e2e:qa:media
- * Requires C:\clips\ to hold at least 3 clips of 9 s or more; ffmpeg on PATH.
+ * Requires C:\clips\samples\ to hold at least 3 clips of 9 s or more; ffmpeg on PATH.
  *
  * Project: 3 real clips (clip 2's stored picture is replaced by an oversized one, clip 3's by null)
  * plus one generated 0.5 s clip. Pass lines come from %TEMP%\rushcut\proxy-bg.log.
@@ -92,11 +92,11 @@ describe("Media pass (thumbnails and waveforms)", () => {
 
     const metas: any[] = await browser.execute(async (shortFolder: string) => {
       const { invoke } = (window as any).__TAURI_INTERNALS__;
-      const real: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
+      const real: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
       const short: any[] = await invoke("scan_folder", { folderPath: shortFolder });
       return [...real.filter((m) => m.duration_ms >= 9000).slice(0, 3), ...short];
     }, shortDir);
-    if (metas.length !== 4) throw new Error(`need 3 clips of 9 s or more in C:\\clips plus the short clip, got ${metas.length}`);
+    if (metas.length !== 4) throw new Error(`need 3 clips of 9 s or more in C:\\clips\\samples plus the short clip, got ${metas.length}`);
 
     // (a) the scan stores a small picture for every clip, the short one included.
     for (const m of metas) expect(isJpegSmall(m.thumbnail_data)).toBe(true);
@@ -227,7 +227,7 @@ async function openTrim(projectId: string) {
 async function firstRealClip(index = 0): Promise<any> {
   return browser.execute(async (i: number) => {
     const { invoke } = (window as any).__TAURI_INTERNALS__;
-    const real: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
+    const real: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
     return real.filter((m) => m.duration_ms >= 9000)[i] ?? null;
   }, index);
 }
@@ -243,7 +243,7 @@ describe("Media pass: a cut wearing its source's old full-size picture (#327 a)"
       try { return /\/(upload|library|trimmer|arrange|sound)\b/.test(await browser.getUrl()); } catch { return false; }
     }, { timeout: 25_000, interval: 300, timeoutMsg: "React never redirected to an app route" });
     const meta = await firstRealClip(0);
-    if (!meta) throw new Error("need a clip of 9 s or more in C:\\clips");
+    if (!meta) throw new Error("need a clip of 9 s or more in C:\\clips\\samples");
     const id: string | null = await browser.execute(async (m: any) => {
       const { invoke } = (window as any).__TAURI_INTERNALS__;
       return invoke("create_project", { name: "Media Pass Cut E2E", clips: [{
@@ -299,7 +299,7 @@ describe("Playing in Film view holds a background proxy encode (#327 b)", () => 
 
     const a = await firstRealClip(0);
     const b = await firstRealClip(4); // a longer HEVC clip: looped 4x below into one 60 s file
-    if (!a || !b) throw new Error("need 5 clips of 9 s or more in C:\\clips");
+    if (!a || !b) throw new Error("need 5 clips of 9 s or more in C:\\clips\\samples");
     // A new source path (new proxy name) so the encode really runs; stream copy, no re-encode.
     excerptDir = fs.mkdtempSync(path.join(os.tmpdir(), "rc-hold-e2e-"));
     excerptName = "zz_hold_long.mp4";

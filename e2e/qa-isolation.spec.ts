@@ -53,7 +53,7 @@ describe("#170 QA isolation preflight", () => {
   });
 
   it("seeds exactly one project and it is the only one (proves an isolated empty DB)", async () => {
-    const metas = await invoke<any[]>("scan_folder", { folderPath: "C:\\clips" });
+    const metas = await invoke<any[]>("scan_folder", { folderPath: "C:\\clips\\samples" });
     expect(Array.isArray(metas) && metas.length > 0).toBe(true);
     const clips = metas.slice(0, 2).map((m) => ({
       filename: m.filename, local_path: m.local_path, size_bytes: m.size_bytes,

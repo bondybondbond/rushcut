@@ -4,7 +4,7 @@
  * "Next: Transitions" disabled/enabled, "Add to Film" flow, TrimBar presence.
  * Run: pnpm test:e2e:trimmer
  *
- * Requires C:\clips\ to contain at least 1 video file.
+ * Requires C:\clips\samples\ to contain at least 1 video file.
  */
 
 import path from "path";
@@ -21,7 +21,7 @@ function ensureScreenshotsDir() {
 async function createTrimmerProject(): Promise<string | null> {
   return browser.execute(async () => {
     const { invoke } = (window as any).__TAURI_INTERNALS__;
-    const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
+    const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
     if (!metas || metas.length === 0) return null;
     const clips = metas.slice(0, 3).map((m: any) => ({
       filename: m.filename,
@@ -239,7 +239,7 @@ describe("Trimmer screen", () => {
     if (!projectId) return;
     const result = await browser.execute(async (id: string) => {
       const { invoke } = (window as any).__TAURI_INTERNALS__;
-      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
+      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
       if (!metas || metas.length === 0) return null;
       // Reuse a path already scanned but not yet in this project's first 3 clips -- if the
       // folder only has 3 files, this intentionally exercises the dedupe path on the 4th call.
@@ -258,7 +258,7 @@ describe("Trimmer screen", () => {
       const second = await invoke("add_clips_cmd", { projectId: id, clips: clipPayload });
       return { firstLen: first.length, secondLen: second.length };
     }, projectId);
-    if (!result) return; // no clips found in C:\clips -- environment gap, not a regression
+    if (!result) return; // no clips found in C:\clips\samples -- environment gap, not a regression
     // First call inserts (0 or 1 depending on whether it was already one of the initial 3);
     // second call with the identical local_path must always dedupe to 0.
     expect(result.secondLen).toBe(0);

@@ -46,7 +46,7 @@ async function reachAppRoute() {
 async function seedProject(transition: "crossfade" | "dip_to_black" | "none", cutMs = 4000): Promise<string | null> {
   const projectId = await browser.execute(async (name: string) => {
     const { invoke } = (window as unknown as { __TAURI_INTERNALS__: { invoke: (c: string, a?: unknown) => Promise<unknown> } }).__TAURI_INTERNALS__;
-    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips" })) as Array<Record<string, unknown>>;
+    const metas = (await invoke("scan_folder", { folderPath: "C:\\clips\\samples" })) as Array<Record<string, unknown>>;
     if (!metas || metas.length < 3) return null;
     const clips = metas.slice(0, 3).map((m) => ({
       filename: m.filename, local_path: m.local_path, size_bytes: m.size_bytes, duration_ms: m.duration_ms,
@@ -163,7 +163,7 @@ for (const { transition, cutMs, label } of VARIANTS) {
       await reachAppRoute();
       projectId = await seedProject(transition, cutMs);
       trackTestProject(projectId);
-      if (!projectId) throw new Error("C:\\clips needs >=3 video files to run this spec");
+      if (!projectId) throw new Error("C:\\clips\\samples needs >=3 video files to run this spec");
     });
 
     it(`Trimmer film mode: ordinary cuts <= ${LATER_CUT_MAX_MS}ms, first cut <= ${STALL_MAX_MS}ms, run length matches the film`, async () => {

@@ -4,7 +4,7 @@
  * Run separately: pnpm test:e2e:render
  *
  * Pre-conditions:
- * - C:\clips\ contains at least 1 video file (MP4/MOV/MKV)
+ * - C:\clips\samples\ contains at least 1 video file (MP4/MOV/MKV)
  * - Tauri binary compiled: pnpm build or pnpm dev (debug)
  * - msedgedriver.exe in PATH matching Edge/WebView2 version
  */
@@ -21,11 +21,11 @@ describe("Full E2E render — /render/:projectId", () => {
     await browser.pause(1500);
   });
 
-  it("scans C:\\clips\\ and creates a project via invoke shortcuts", async () => {
+  it("scans C:\\clips\\samples\\ and creates a project via invoke shortcuts", async () => {
     const result = await browser.execute(async () => {
       const { invoke } = (window as any).__TAURI_INTERNALS__;
-      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips" });
-      if (!metas || metas.length === 0) throw new Error("No clips in C:\\clips");
+      const metas: any[] = await invoke("scan_folder", { folderPath: "C:\\clips\\samples" });
+      if (!metas || metas.length === 0) throw new Error("No clips in C:\\clips\\samples");
       const clips = metas.slice(0, 3).map((m: any) => ({
         filename: m.filename,
         local_path: m.local_path,
