@@ -1846,3 +1846,10 @@ Follow-up (#334): a route like `/trimmer/:projectId` reuses one screen when only
 **Problem:** the export took the first and last quiet stretch as the edges of a track, so a pause dropped everything on one side of it (one real track lost its first 29 s) and fading endings were cut.
 **Solution:** a `silencedetect` stretch is an edge only if it touches the start or end of the file. Use -60 dB for silence; -35 dB is merely quiet. Take the length by counting decoded samples (`-ac 1 -ar 8000 -f s16le -`): ffmpeg's `time=` stops short of the end and an MP3 header can be wrong.
 **Test:** assert the level of the ending itself (quiet, not merely audible): a needless extra loop also sounds "audible" there.
+
+## Audio -- fitting a track to a length by whole phrases; proving the defect checks (#358, 2026-12-24)
+
+**Worked:** downbeats from beat_this, jumps only a multiple of 4 bars apart, the track's own ending kept, a short crossfade just before the downbeat. Approved by ear, after a beat-joined reverbed ending had lost 0 of 3.
+**Lesson:** show that EACH check can fail on its own bad input. Testing the set as a group hid a phrase check that could never fail (its plans were already built in phrase steps) and a double-hit limit so loose it passed everything.
+**Also:** before calling a flagged transient a join defect, measure the untouched source at the same bar line after the same encode. beat_this gives unsteady bars on loose-tempo tracks: refuse, do not tune to fit.
+**WSL:** `python3 -m venv` without ensurepip still works as `--without-pip` plus `pip --python <venv>/bin/python`; from Git Bash, put anything with `$VARS` in a script file.
