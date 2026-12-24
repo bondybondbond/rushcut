@@ -1853,3 +1853,9 @@ Follow-up (#334): a route like `/trimmer/:projectId` reuses one screen when only
 **Lesson:** show that EACH check can fail on its own bad input. Testing the set as a group hid a phrase check that could never fail (its plans were already built in phrase steps) and a double-hit limit so loose it passed everything.
 **Also:** before calling a flagged transient a join defect, measure the untouched source at the same bar line after the same encode. beat_this gives unsteady bars on loose-tempo tracks: refuse, do not tune to fit.
 **WSL:** `python3 -m venv` without ensurepip still works as `--without-pip` plus `pip --python <venv>/bin/python`; from Git Bash, put anything with `$VARS` in a script file.
+
+## FFmpeg -- changing part of a finished film without rendering it again (#359, 2026-12-24)
+
+**Worked:** `h264_amf` at its defaults gave a keyframe every 30 frames and no B-frames; check both first with ffprobe (keyframe times, `has_b_frames=0`). Remake only the changed stretch from the sources, from one keyframe to a later one, with the same encoder settings. Copy the rest as raw H.264 (`-c copy -bsf:v h264_mp4toannexb -f h264`), join the files with `cat`, then mux once: `ffmpeg -r 30000/1001 -f h264 -i all.h264 -i sound.m4a -c copy out.mp4`.
+**Check:** count the frames, then compare every reused frame decoded (`-an -f framemd5`). Leave the sound out of the hash, or a new soundtrack makes every frame look changed. Raw packet hashes also differ, because the headers are rewritten.
+**Lesson:** settle bitrate on one busy shot first. QP 18/20 gave 147 Mbit/s on forest and water; QP 23/25 gave 75 with SSIM 0.977 or higher against it (six 1.5 s samples).
