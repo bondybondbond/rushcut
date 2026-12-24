@@ -398,3 +398,4 @@ u = unknown.
 | D353 | #353 | product | 2026-12-23 | forward | 0 | 1 | 60 | 623 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D356 | #356 | product | 2026-12-23 | forward | 1 | 0 | 29 | 293 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D358 | #358 | product | 2026-12-24 | forward | 0 | 0 | 45 | 357 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
+| D359 | #359 | product | 2026-12-24 | forward | 1 | 1 | 31 | 333 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
