@@ -1859,3 +1859,11 @@ Follow-up (#334): a route like `/trimmer/:projectId` reuses one screen when only
 **Worked:** `h264_amf` at its defaults gave a keyframe every 30 frames and no B-frames; check both first with ffprobe (keyframe times, `has_b_frames=0`). Remake only the changed stretch from the sources, from one keyframe to a later one, with the same encoder settings. Copy the rest as raw H.264 (`-c copy -bsf:v h264_mp4toannexb -f h264`), join the files with `cat`, then mux once: `ffmpeg -r 30000/1001 -f h264 -i all.h264 -i sound.m4a -c copy out.mp4`.
 **Check:** count the frames, then compare every reused frame decoded (`-an -f framemd5`). Leave the sound out of the hash, or a new soundtrack makes every frame look changed. Raw packet hashes also differ, because the headers are rewritten.
 **Lesson:** settle bitrate on one busy shot first. QP 18/20 gave 147 Mbit/s on forest and water; QP 23/25 gave 75 with SSIM 0.977 or higher against it (six 1.5 s samples).
+
+## Film building -- animated overlays, music joins and spoken lines (#363, 2026-12-25)
+
+**Worked:** draw overlays as HTML/SVG pages and capture them as transparent PNG frames through headless Chrome (`--disable-gpu` was about 8x faster here), then lay them over the clip with FFmpeg. Name each rendered piece after a hash of its FFmpeg arguments, so an unchanged piece is reused even when it moves in the film.
+**Music join:** level, tone and beat checks can all pass while a singer is cut off. Also measure where the voice is and join in a singing pause.
+**Speech to text:** whisper invents plausible lines over near silence (one at -47 dB). Accept a line only if two readings agree and its level is above the noise.
+**Scaling drawn text:** line width, outline and wobble must shrink with the letters, or small text looks ragged.
+**Trap:** a cached overlay is looked up by its name, not its content. Give it a new name after every change, or the old picture is used.
