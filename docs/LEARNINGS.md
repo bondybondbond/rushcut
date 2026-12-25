@@ -1867,3 +1867,10 @@ Follow-up (#334): a route like `/trimmer/:projectId` reuses one screen when only
 **Speech to text:** whisper invents plausible lines over near silence (one at -47 dB). Accept a line only if two readings agree and its level is above the noise.
 **Scaling drawn text:** line width, outline and wobble must shrink with the letters, or small text looks ragged.
 **Trap:** a cached overlay is looked up by its name, not its content. Give it a new name after every change, or the old picture is used.
+
+## Film building -- pieces, held frames and montage pace (#364, 2026-12-25)
+- A rendered piece named by a hash of its settings does not change name when a drawing or photo card behind it is redrawn. Delete that piece first, or the old picture is joined without any error.
+- Never render the video pieces while a photo card is still being written: the piece comes out short or fails. Finish the cards first, or skip the pieces that use them.
+- A closing clip shorter than its slot was frozen on its last frame for about 7 seconds. Every automatic check passed; the viewer noticed at once. Compare each slot with the real clip length.
+- A montage of 1.4 s shots between ordinary 2-4 s shots of the same place was not noticed as one. Ten shots of 0.9 s on the beat, framed closer and each with a short settling zoom, read clearly in stills and were approved.
+- Ranking tracks by how their loudness, note hits and brightness follow a scene map picked a different track from the one the viewer preferred (one film, close scores). Measuring the chosen track to place scenes was the useful part.

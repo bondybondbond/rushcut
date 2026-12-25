@@ -401,3 +401,4 @@ u = unknown.
 | D359 | #359 | product | 2026-12-24 | forward | 1 | 1 | 31 | 333 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D363 | #363 | product | 2026-12-25 | forward | 3 | 0 | 18 | 212 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
 | D362 | #362 | tooling | 2026-12-25 | forward | 0 | 0 | 25 | 240 | pending | pending | pending | unknown | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
+| D364 | #364 | product | 2026-12-25 | forward | 2 | 0 | 40 | 380 | pending | pending | pending | validated | a:j b:j c:d d:d lvl:j (a,b,c provisional) |  |
