@@ -3,6 +3,8 @@
 > **Phase goal:** The founder turns a real session's raw clips into a 3–6 min film with music, cards, zoom and transitions, at the quality of their usual Resolve export, and is proud enough to publish it.
 >
 > **Phase 2 exit gate:** "I produced my last three real films from start to finish in RushCut and was proud to publish each of them." Not: paying users. Not: user testing scores. A film that starts from an AI first cut counts if it is corrected and exported in RushCut and published. (Earlier gate: `archive/DECISIONS.md` DEC-018, DEC-020.)
+>
+> **Status (2026-12-25): app development is paused.** The exit gate above is unchanged and not met. The next step for the app is decided at a review by 2027-03-31.
 
 ---
 
